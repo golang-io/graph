@@ -158,7 +158,8 @@ export function formatRunInputValue(val: unknown): string {
 }
 
 /**
- * 按 Schema 类型生成占位值（用于 JSON 模板与「参数示例」输入框占位）。
+ * 按 Schema 生成占位值（用于 JSON 模板与「参数示例」输入框占位）。
+ * 对象按 properties 逐字段展开，数组元素按 items 递归，避免给出 [{}] 这种缺必填字段的示例。
  */
 export function placeholderForSchema(schema?: GraphJSONSchema | null): unknown {
   const t = schema?.type
@@ -176,21 +177,39 @@ export function placeholderForSchema(schema?: GraphJSONSchema | null): unknown {
       return true
     case 'array': {
       const items = schema?.items && !Array.isArray(schema.items) ? schema.items : undefined
-      const itemType = items?.type
+      if (!items) return ['a', 'b', 'c']
+      const itemType = items.type
       const itemPrimary = Array.isArray(itemType) ? itemType[0] : itemType
+      // 标量数组保留原先的多项示例；对象 / 嵌套数组只给一项，避免占位过长。
       if (itemPrimary === 'integer' || itemPrimary === 'number') return [1, 2, 3]
       if (itemPrimary === 'boolean') return [true, false]
-      if (itemPrimary === 'object') return [{}]
-      return ['a', 'b', 'c']
+      if (itemPrimary === 'string' || itemPrimary === undefined) return ['a', 'b', 'c']
+      return [placeholderForSchema(items)]
     }
-    case 'object':
-      return {}
+    case 'object': {
+      const props = schema?.properties
+      if (!props || Object.keys(props).length === 0) return {}
+      const out: Record<string, unknown> = {}
+      for (const [name, prop] of Object.entries(props)) {
+        out[name] = placeholderForSchema(prop)
+      }
+      return out
+    }
     case 'null':
       return null
     case 'string':
     default:
       return 'Ada'
   }
+}
+
+/**
+ * 把 Graph.InputSchema 或单个参数 Schema 格式化为缩进 JSON，供填写面板展示。
+ * 无 Schema 时返回空串。
+ */
+export function formatInputSchemaJSON(schema?: GraphJSONSchema | null): string {
+  if (!schema) return ''
+  return JSON.stringify(schema, null, 2)
 }
 
 /** 输入框占位文案：展示该类型的参数示例（紧凑 JSON / 字符串）。 */

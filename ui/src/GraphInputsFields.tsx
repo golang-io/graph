@@ -6,6 +6,7 @@
  * Fill vs declare: run-time only edits values; schema is authored at design time.
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { Button, Input, Select } from './host-ui'
 import { ListRowRemoveButton } from './ListRowRemoveButton'
 import { isValidDataName } from './node-outputs'
@@ -16,6 +17,7 @@ import {
   buildRunInputJsonTemplate,
   defaultRunInputSchema,
   examplePlaceholderText,
+  formatInputSchemaJSON,
   formatRunInputJsonObject,
   mergeUndeclaredRunInputFields,
   parseRunInputJsonObject,
@@ -48,6 +50,77 @@ function rowPrimaryType(schema: GraphJSONSchema): string {
     return t[0] ?? 'string'
   }
   return typeof t === 'string' && t ? t : 'string'
+}
+
+const SCHEMA_FLYOUT_WIDTH = 280
+
+/** 点击类型徽章后，在运行参数框右侧弹出 JSON Schema，避免和参数框重叠。 */
+function SchemaFlyout({
+  schema,
+  title,
+  anchor,
+  panel,
+  onClose,
+}: {
+  schema?: GraphJSONSchema | null
+  title: string
+  anchor: DOMRect
+  panel: DOMRect
+  onClose: () => void
+}) {
+  const panelRef = useRef<HTMLDivElement>(null)
+  const text = formatInputSchemaJSON(schema)
+  const [pos, setPos] = useState(() => flyoutPosition(anchor, panel))
+
+  useEffect(() => {
+    setPos(flyoutPosition(anchor, panel))
+  }, [anchor, panel])
+
+  useEffect(() => {
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null
+      if (panelRef.current?.contains(target)) return
+      // 再次点击同一类型徽章由按钮自己切换，这里只处理点到别处。
+      if (target instanceof Element && target.closest('[data-schema-anchor]')) return
+      onClose()
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [onClose])
+
+  if (!text) return null
+  return createPortal(
+    <div
+      ref={panelRef}
+      role="dialog"
+      aria-label={title}
+      className="fixed z-[80] flex w-[280px] max-w-[calc(100vw-1rem)] flex-col gap-1.5 rounded-ui border border-border bg-card p-2.5 text-xs shadow-xl"
+      style={{ left: pos.left, top: pos.top }}
+    >
+      <div className="font-medium text-foreground">{title}</div>
+      <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] leading-relaxed text-muted-foreground">
+        {text}
+      </pre>
+    </div>,
+    document.body,
+  )
+}
+
+/** 弹窗贴在运行参数框外侧：优先右侧，右侧不够再放到左侧。纵向与被点击的类型徽章对齐。 */
+function flyoutPosition(anchor: DOMRect, panel: DOMRect): { left: number; top: number } {
+  const gap = 12
+  const width = Math.min(SCHEMA_FLYOUT_WIDTH, window.innerWidth - 16)
+  let left = panel.right + gap
+  if (left + width > window.innerWidth - 8) left = Math.max(8, panel.left - width - gap)
+  const top = Math.min(Math.max(8, anchor.top), window.innerHeight - 48)
+  return { left, top }
 }
 
 function applyRowType(row: RunInputRow, typ: string): RunInputRow {
@@ -108,6 +181,16 @@ export function GraphInputsFields({
   const [jsonDraft, setJsonDraft] = useState<string>(() => formatRunInputJsonObject(inputs, currentValues))
   const [jsonError, setJsonError] = useState<string>('')
   const [expanded, setExpanded] = useState<Record<number, boolean>>({})
+  // 当前打开 Schema 弹窗的参数名；JSON 页用固定键 '__schema__' 表示整份 Schema。
+  // panel 是运行参数框的矩形，用来把弹窗放到框外，避免叠在输入区上。
+  const rootRef = useRef<HTMLDivElement>(null)
+  const [schemaFlyout, setSchemaFlyout] = useState<{ key: string; anchor: DOMRect; panel: DOMRect } | null>(null)
+  const openSchemaFlyout = (key: string, anchor: DOMRect) => {
+    // 宿主会把本组件包进带边框的参数框；用外层盒子的右缘定位，弹窗才不会压住参数框。
+    const box = rootRef.current?.parentElement ?? rootRef.current
+    const panel = box?.getBoundingClientRect() ?? anchor
+    setSchemaFlyout((cur) => (cur?.key === key ? null : { key, anchor, panel }))
+  }
   const lastJsonValuesRef = useRef<Record<string, string> | null>(currentValues)
 
   useEffect(() => {
@@ -138,7 +221,8 @@ export function GraphInputsFields({
       }
       const res = validateRunInput(one, { [f.name]: obj[f.name] })
       if (!res.ok) {
-        map[f.name] = res.issues[0]?.message ?? '类型不符'
+        // 带上相对路径，避免数组元素缺字段时只显示「请填写」，看不出缺的是哪一项。
+        map[f.name] = formatRunInputIssues(res.issues)
       }
     }
     return map
@@ -215,7 +299,7 @@ export function GraphInputsFields({
   }
 
   return (
-    <div className="flex flex-col gap-2.5">
+    <div ref={rootRef} className="flex flex-col gap-2.5">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           {/* 填写 / 声明 切换：类型与必填只在声明模式可改 */}
@@ -450,12 +534,13 @@ export function GraphInputsFields({
               尚未声明运行参数。请切换到「声明」添加，或切换到「JSON」粘贴对象（未声明键不会自动写入 Schema）。
             </div>
           ) : (
-            // 两列：参数名 + 全宽输入框；类型以内嵌右侧小徽章显示，不单独占一列
+            // 两列：参数名 + 输入框。类型徽章回到输入框右侧，点击后在右侧弹出该参数的 JSON Schema。
             <div className="max-h-80 space-y-2 overflow-y-auto pr-0.5">
               {inputs.map((f, idx) => {
                 const valueError = fieldErrors?.[f.name] || liveIssues[f.name] || ''
                 const typeText = schemaTypeLabel(f.schema)
                 const example = examplePlaceholderText(f.schema)
+                const open = schemaFlyout?.key === f.name
                 return (
                   <div key={idx} className="space-y-1">
                     <div className="grid grid-cols-[5.5rem_minmax(0,1fr)] items-center gap-x-2.5">
@@ -487,12 +572,23 @@ export function GraphInputsFields({
                             })
                           }
                         />
-                        <span
-                          className="pointer-events-none absolute right-2 top-1/2 max-w-[6.25rem] -translate-y-1/2 truncate rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted-foreground"
-                          title={`类型：${typeText}`}
+                        <button
+                          type="button"
+                          data-schema-anchor=""
+                          aria-expanded={open}
+                          aria-label={`查看 ${f.name} 的 JSON Schema`}
+                          title={`查看 ${f.name} 的 JSON Schema`}
+                          onClick={(e) => {
+                            openSchemaFlyout(f.name, e.currentTarget.getBoundingClientRect())
+                          }}
+                          className={`absolute right-2 top-1/2 max-w-[6.25rem] -translate-y-1/2 truncate rounded px-1.5 py-0.5 font-mono text-[10px] leading-none cursor-pointer ${
+                            open
+                              ? 'bg-primary/15 text-primary'
+                              : 'bg-muted/60 text-muted-foreground hover:text-foreground'
+                          }`}
                         >
                           {typeText}
-                        </span>
+                        </button>
                       </div>
                     </div>
                     {valueError ? (
@@ -512,6 +608,25 @@ export function GraphInputsFields({
       ) : (
         /* —— JSON 填写 —— */
         <div className="flex flex-col gap-2">
+          <div className="flex justify-end">
+            <button
+              type="button"
+              data-schema-anchor=""
+              aria-expanded={schemaFlyout?.key === '__schema__'}
+              aria-label="查看运行参数 JSON Schema"
+              title="查看运行参数 JSON Schema"
+              onClick={(e) => {
+                openSchemaFlyout('__schema__', e.currentTarget.getBoundingClientRect())
+              }}
+              className={`rounded px-1.5 py-0.5 font-mono text-[10px] leading-none cursor-pointer ${
+                schemaFlyout?.key === '__schema__'
+                  ? 'bg-primary/15 text-primary'
+                  : 'bg-muted/60 text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              Schema
+            </button>
+          </div>
           <textarea
             rows={7}
             aria-label="JSON 运行参数输入"
@@ -554,6 +669,15 @@ export function GraphInputsFields({
           </p>
         </div>
       )}
+      {schemaFlyout ? (
+        <SchemaFlyout
+          schema={schemaFlyout.key === '__schema__' ? schema : inputs.find((f) => f.name === schemaFlyout.key)?.schema}
+          title={schemaFlyout.key === '__schema__' ? '运行参数 JSON Schema' : `${schemaFlyout.key} 的 JSON Schema`}
+          anchor={schemaFlyout.anchor}
+          panel={schemaFlyout.panel}
+          onClose={() => setSchemaFlyout(null)}
+        />
+      ) : null}
     </div>
   )
 }

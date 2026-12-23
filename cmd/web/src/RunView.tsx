@@ -67,7 +67,6 @@ import {
   applyWatchEvent,
   useGraphDocument,
   useGraphHistory,
-  withEndpointSides,
   withNodeEndpointSides,
   type EndpointSides,
   type GraphDebugInject,
@@ -366,7 +365,8 @@ export default function RunView({ doc, pack, onSaved, workflowSelector }: Props)
       setSaving(true)
       setError('')
       try {
-        const current = withEndpointSides(overrideDoc ?? editor.getDocument(), activePack.registry)
+        // 运行前若有未保存改动会先走这里；savePayload 补齐新拖入节点缺失的 EndpointSides
+        const current = editor.savePayload(activePack.registry, overrideDoc)
         const saved = await api.save(doc.GraphID, { Name: doc.Name, Description: doc.Description, ...current })
         const normalized = { ...saved, UI: parseGraphUI(saved.UI) }
         editor.load(normalized)

@@ -66,6 +66,29 @@ describe('endpoint sides in the document', () => {
     expect(documentFromProjection(nodes, p.edges, base).UI?.EndpointSides).toEqual({ a: { In: 'top', Out: 'bottom' }, b: { In: 'top' } })
   })
 
+  it('fills start and end EndpointSides after palette nodes are written back without sides', () => {
+    // 节点库拖入的开始 / 结束节点没有 endpointSides；画布按缺省边显示句柄，写回文档时不会自动补齐。
+    const startEnd = createGraphNodePackFromCatalog('start-end', [
+      { ID: '__INNER__.start', Name: '开始', Endpoints: { Outputs: ['Out'] } },
+      { ID: '__INNER__.end', Name: '结束', Endpoints: { Inputs: ['In'] } },
+    ])
+    const empty: GraphUI = { Graph: { Nodes: [], Edges: [] }, UI: {} }
+    const added = documentFromProjection(
+      [
+        { id: 'start', type: '__INNER__.start', name: '开始', config: {}, position: { x: 40, y: 80 } },
+        { id: 'finish', type: '__INNER__.end', name: '结束', config: {}, position: { x: 280, y: 80 } },
+      ],
+      [{ id: 'e1', from: 'start', to: 'finish' }],
+      empty,
+    )
+    expect(added.Graph.Nodes.map((n) => n.ID)).toEqual(['start', 'finish'])
+    // 保存若直接提交 getDocument()，后端 CleanEndpointSides 会因缺少端点所在边拒绝。
+    expect(added.UI?.EndpointSides?.start).toBeUndefined()
+    expect(added.UI?.EndpointSides?.finish).toBeUndefined()
+    const filled = withEndpointSides(added, startEnd.registry)
+    expect(filled.UI?.EndpointSides).toEqual({ start: { Out: 'right' }, finish: { In: 'left' } })
+  })
+
   it('drops a legacy Direction key and parses four rails', () => {
     const ui = parseGraphUI({ Direction: 'RL', EndpointSides: { a: { In: 'top', Error: 'bottom' } }, EdgeRails: { e1: 'left', e2: 'bottom', e3: 'above' } })
     expect(ui).not.toHaveProperty('Direction')

@@ -105,6 +105,7 @@ export {
   collectRunInputValues,
   defaultRunInputSchema,
   examplePlaceholderText,
+  formatInputSchemaJSON,
   formatRunInputJsonObject,
   formatRunInputValue,
   mergeUndeclaredRunInputFields,

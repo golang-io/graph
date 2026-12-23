@@ -10,6 +10,9 @@ import {
 import {
   buildRunInputJsonTemplate,
   collectRunInputValues,
+  examplePlaceholderText,
+  formatInputSchemaJSON,
+  placeholderForSchema,
   formatRunInputJsonObject,
   formatRunInputValue,
   mergeUndeclaredRunInputFields,
@@ -169,5 +172,42 @@ describe('run-input-schema value & JSON helpers', () => {
     expect(merged[3]?.schema).toEqual({ type: 'boolean' })
     expect(merged[4]?.schema).toEqual({ type: 'integer' })
     expect(merged[5]?.schema).toEqual({ type: 'string' })
+  })
+
+  it('builds object and array-of-object placeholders from nested schema properties', () => {
+    const orders = {
+      type: 'array' as const,
+      items: {
+        type: 'object' as const,
+        additionalProperties: false,
+        required: ['name', 'price', 'qty'],
+        properties: {
+          name: { type: 'string' as const },
+          price: { type: 'number' as const },
+          qty: { type: 'number' as const },
+        },
+      },
+    }
+    expect(placeholderForSchema(orders)).toEqual([{ name: 'Ada', price: 40, qty: 40 }])
+    expect(examplePlaceholderText(orders)).toBe('[{"name":"Ada","price":40,"qty":40}]')
+    expect(placeholderForSchema({ type: 'object', properties: { host: { type: 'string' }, port: { type: 'integer' } } })).toEqual({
+      host: 'Ada',
+      port: 1,
+    })
+    // 空对象 Schema 仍给出 {}，避免凭空编造字段。
+    expect(placeholderForSchema({ type: 'object' })).toEqual({})
+  })
+
+  it('formats the declared InputSchema as indented JSON', () => {
+    const schema = {
+      type: 'object' as const,
+      required: ['orders'],
+      additionalProperties: false,
+      properties: {
+        orders: { type: 'array' as const, items: { type: 'object' as const, properties: { name: { type: 'string' as const } } } },
+      },
+    }
+    expect(formatInputSchemaJSON(schema)).toBe(JSON.stringify(schema, null, 2))
+    expect(formatInputSchemaJSON(undefined)).toBe('')
   })
 })

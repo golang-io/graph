@@ -23,7 +23,6 @@ import {
   scopedId,
   useGraphDocument,
   useGraphHistory,
-  withEndpointSides,
   withNodeEndpointSides,
   type GraphDefinition,
   type GraphNodePack,
@@ -134,9 +133,8 @@ export default function Editor({ doc, pack, onSaved }: Props) {
     setSaving(true)
     setError('')
     try {
-      // 后端要求每个节点（含循环体内节点）的每个端点都写明所在边；缺失的按入口在左、出口在右补齐后再提交，
-      // 已不存在的端点（如删掉的 switch 分支）同时清除
-      const current = withEndpointSides(editor.getDocument(), activePack.registry)
+      // 后端要求每个节点（含循环体内节点）的每个端点都写明所在边；savePayload 按注册表补齐缺省边后再提交
+      const current = editor.savePayload(activePack.registry)
       const saved = await api.save(doc.GraphID, { Name: doc.Name, Description: doc.Description, ...current })
       // 服务端返回规范化后的定义（含新版本号）；布局再经 parseGraphUI 过滤为画布认识的键。
       const normalized = { ...saved, UI: parseGraphUI(saved.UI) }

@@ -214,8 +214,9 @@ export function WorkflowEditorPage({ graphId }: { graphId: string }) {
   }
 
   // 5. 保存图操作 (对应 PUT /api/graphs/{id})
+  // getDocument() 不含新拖入节点的缺省端点边；savePayload 按注册表补齐 UI.EndpointSides 后再提交。
   const handleSave = async () => {
-    const payload = editor.savePayload();
+    const payload = editor.savePayload(nodePack.registry);
     await fetch(`/api/graphs/${graphId}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -270,7 +271,7 @@ export function WorkflowEditorPage({ graphId }: { graphId: string }) {
 | **`GraphPalette`** | 左侧节点拖拽物料库 | 显示由 `nodeSpecs` 解析生成的全部可用节点分类 |
 | **`GraphNodePropsPanel`**| 右侧选中节点属性编辑器 | 配置节点参数字面量、连线输入字段与分支选项 |
 | **`GraphEditToolbar`** | 撤销、重做、对齐、清空工具栏 | 传入 `editor` 实例即可 |
-| **`useGraphDocument`** | 图编辑内核状态 Hook | 提供 `editor.canUndo`、`editor.undo()`、`editor.savePayload()` |
+| **`useGraphDocument`** | 图编辑内核状态 Hook | 提供 `editor.getDocument()`、`editor.savePayload(registry)`；保存必须走后者，以补齐每个端点的所在边 |
 | **`useGraphNodeCatalog`**| 异步加载并缓存节点类型列表 | `const { specs } = useGraphNodeCatalog(fetchApi)` |
 | **`createGraphNodePackFromCatalog`** | 将接口规格转化为画布节点 Pack | 生成带有图标、端点配置和参数规格的对象 |
 | **`parseGraphUI`** | 解析图的布局坐标与折叠状态 | 解析后端返回的 `UI` 结构体 |
@@ -285,7 +286,7 @@ export function WorkflowEditorPage({ graphId }: { graphId: string }) {
    - 调用 `GET /node-specs`，获得包含全部节点端口（`In`、`Out`、`Case0`..`Case15`）及参数声明的注册表。
 2. **图加载与结构保存**：
    - 加载：`GET /graphs/{id}`，返回 `GraphDefinition`（包含 `Graph` 执行拓扑与 `UI` 视觉坐标）；
-   - 保存：`PUT /graphs/{id}`，`editor.savePayload()` 会自动生成符合后端严格校验（大驼峰、无非法未声明字段）的请求体。
+   - 保存：`PUT /graphs/{id}`，提交 `editor.savePayload(registry)`。画布会按缺省边显示句柄，但 `getDocument()` 只写回节点上已有的 `endpointSides`；新拖入的节点必须经 `savePayload` 按注册表补齐 `UI.EndpointSides`，否则后端返回 `endpoint sides required`。
 3. **实时运行轨迹展示 (Task Watch)**：
    - 监听 `GET /tasks/{id}/watch`（SSE 流式事件）；
    - 将流式推过来的 `TaskSnapshot` 挂载到画布，画布内置自动着色（`RUNNING` 呼吸动效、`SUCCEEDED` 绿色高亮、`FAILED` 错误回溯）。
