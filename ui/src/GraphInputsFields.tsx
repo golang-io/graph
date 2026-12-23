@@ -123,6 +123,18 @@ function flyoutPosition(anchor: DOMRect, panel: DOMRect): { left: number; top: n
   return { left, top }
 }
 
+/**
+ * Schema 弹层的定位参照。
+ * 宿主对话框带 role=dialog 时用外框；直接父节点可能是内层滚动区，按它定位会压进对话框。
+ * 没有对话框时退回直接父节点，对应 graph 自己的带边框参数面板。
+ */
+export function schemaFlyoutBox(root: HTMLElement | null): HTMLElement | null {
+  if (!root) return null
+  const dialog = root.closest('[role="dialog"]')
+  if (dialog && dialog !== root) return dialog as HTMLElement
+  return root.parentElement ?? root
+}
+
 function applyRowType(row: RunInputRow, typ: string): RunInputRow {
   if (typ === 'any') {
     return { ...row, schema: { ...ANY_VALUE_SCHEMA, description: row.schema.description } }
@@ -186,8 +198,8 @@ export function GraphInputsFields({
   const rootRef = useRef<HTMLDivElement>(null)
   const [schemaFlyout, setSchemaFlyout] = useState<{ key: string; anchor: DOMRect; panel: DOMRect } | null>(null)
   const openSchemaFlyout = (key: string, anchor: DOMRect) => {
-    // 宿主会把本组件包进带边框的参数框；用外层盒子的右缘定位，弹窗才不会压住参数框。
-    const box = rootRef.current?.parentElement ?? rootRef.current
+    // 用对话框外框或带边框的参数面板右缘定位，避免弹层压住宿主容器。
+    const box = schemaFlyoutBox(rootRef.current)
     const panel = box?.getBoundingClientRect() ?? anchor
     setSchemaFlyout((cur) => (cur?.key === key ? null : { key, anchor, panel }))
   }
