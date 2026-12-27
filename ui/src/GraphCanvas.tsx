@@ -1,9 +1,10 @@
 import {
-  Background, BackgroundVariant, Controls, MiniMap, ReactFlow, ReactFlowProvider,
+  Background, BackgroundVariant, ControlButton, Controls, MiniMap, ReactFlow, ReactFlowProvider,
   applyNodeChanges, applyEdgeChanges, useReactFlow, useStoreApi, SelectionMode,
   type Node, type Edge, type NodeChange, type EdgeChange, type Connection, type Viewport,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
+import { PanelRight } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type MouseEvent } from 'react'
 import type { GraphUI } from './types'
 import type { GraphNodePack } from './node-pack'
@@ -65,6 +66,20 @@ export type GraphCanvasProps = {
 export function GraphCanvas(props: GraphCanvasProps) {
   useThemeVersion()
   const [renderer, setRenderer] = useCanvasRenderer(props.canvas.renderer)
+  // 缩略图默认收拢，开关固定在左下角控件组；showMiniMap: false 时连开关都不提供。
+  const [minimapOpen, setMinimapOpen] = useState(false)
+  const minimapEnabled = props.canvas.showMiniMap !== false
+  const controlsExtra = minimapEnabled ? (
+    <ControlButton
+      title={minimapOpen ? '收起缩略图' : '缩略图'}
+      aria-label={minimapOpen ? '收起缩略图' : '缩略图'}
+      aria-pressed={minimapOpen}
+      onClick={() => setMinimapOpen((open) => !open)}
+    >
+      <PanelRight />
+    </ControlButton>
+  ) : null
+  const canvas = { ...props.canvas, showMiniMap: minimapEnabled && minimapOpen }
   // 容器（map 循环体）展开 / 收起：可编辑画布写进 UI.SubLayouts[].Collapsed（子图层 Layout），作为一次可撤销的编辑；
   // 只读画布（未传 onChange，如运行详情）只在本组件内记住状态，用于预览，不写回文档。
   const [localBodies, setLocalBodies] = useState<Record<string, boolean>>({})
@@ -92,14 +107,15 @@ export function GraphCanvas(props: GraphCanvasProps) {
           <X6Canvas
             document={document} onToggleBody={onToggleBody} nodePack={props.nodePack} view={props.view} onChange={props.onChange} onViewChange={props.onViewChange} onBeforeEdit={props.onBeforeEdit} interaction={props.interaction}
             onNodeClick={props.onNodeClick} onNodeDoubleClick={props.onNodeDoubleClick} onEdgeClick={props.interaction?.onEdgeClick} onPaneClick={props.onPaneClick}
-            canvas={props.canvas}
+            canvas={canvas}
+            controlsExtra={controlsExtra}
             className="h-full w-full"
             initialViewportMatrix={remembered?.kind === 'x6' ? remembered.matrix : undefined}
             onViewportMatrix={(matrix) => rememberViewport(memoryKey, { kind: 'x6', matrix: { ...matrix } })}
           />
         ) : (
           <ReactFlowProvider initialMinZoom={minZoom} initialMaxZoom={maxZoom}>
-            <XyflowCanvasInner {...props} document={document} onToggleBody={onToggleBody}
+            <XyflowCanvasInner {...props} document={document} canvas={canvas} controlsExtra={controlsExtra} onToggleBody={onToggleBody}
               initialViewport={remembered?.kind === 'xyflow' ? remembered.viewport : undefined}
               onViewportChange={(viewport) => rememberViewport(memoryKey, { kind: 'xyflow', viewport: { ...viewport } })}
             />
@@ -223,9 +239,11 @@ function sameRFEdge(prev: Edge, next: Edge): boolean {
 }
 
 function XyflowCanvasInner({
-  document, nodePack, view = {}, onChange, onViewChange, onBeforeEdit, onNodeClick, onNodeDoubleClick, onPaneClick, canvas, interaction = {}, backgroundColor, onToggleBody,
+  document, nodePack, view = {}, onChange, onViewChange, onBeforeEdit, onNodeClick, onNodeDoubleClick, onPaneClick, canvas, interaction = {}, backgroundColor, controlsExtra, onToggleBody,
   initialViewport, onViewportChange,
 }: GraphCanvasProps & {
+  /** 左下角控件组的内置按钮，由 GraphCanvas 注入 */
+  controlsExtra?: ReactNode
   onToggleBody?: (id: string, collapsed: boolean) => void
   /** 切页签回来时恢复的视口（有记忆时不再重新拟合）；缺省则首次挂载拟合。 */
   initialViewport?: Viewport
@@ -612,13 +630,14 @@ function XyflowCanvasInner({
     >
       <Background variant={BackgroundVariant.Dots} gap={16} size={1} color={backgroundColor} />
       {canvas.showControls !== false && (
-        <Controls showInteractive={canvas.controlsInteractive !== false} fitViewOptions={fitViewOptions} className="!m-3" />
+        <Controls showInteractive={canvas.controlsInteractive !== false} fitViewOptions={fitViewOptions} className="!m-3">{controlsExtra}</Controls>
       )}
       {canvas.showMiniMap !== false && (
         <MiniMap
           pannable
           zoomable
           className="!m-3"
+          style={{ width: 120, height: 90 }}
           bgColor={graphMinimapBg()} maskColor={graphMinimapMask()} nodeColor={minimapNodeColor} nodeStrokeColor={isGraphDarkMode() ? '#52525b' : '#d4d4d8'}
           nodeStrokeWidth={1} nodeBorderRadius={4}
         />

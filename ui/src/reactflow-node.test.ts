@@ -60,6 +60,19 @@ describe('ReactFlow linear graph', () => {
     expect(typeof html).toBe('string')
   })
 
+  it('ships a minimap toggle in the controls panel, collapsed by default', () => {
+    const html = renderToString(
+      React.createElement(GraphCanvas, {
+        document: doc,
+        nodePack: graphDecorationNodePack,
+        canvas: { renderer: 'xyflow' } as never,
+      }),
+    )
+    const controls = html.slice(html.indexOf('data-testid="rf__controls"'), html.indexOf('react-flow__node-desc'))
+    expect(controls).toContain('aria-label="缩略图"')
+    expect(html).not.toContain('data-testid="rf__minimap"')
+  })
+
   it('defers document write during dragging frames and commits once on drag stop', () => {
     const resizing = { current: false }
     let nodes = graphToFlow(doc.Graph, doc.UI, graphDecorationNodePack.registry).nodes as Node<RFNodeData>[]

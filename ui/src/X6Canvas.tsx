@@ -88,6 +88,8 @@ export type X6CanvasProps = {
   canvas: GraphCanvasConfig
   className?: string
   style?: CSSProperties
+  /** 左下角控件组的内置按钮，由 GraphCanvas 注入 */
+  controlsExtra?: ReactNode
   children?: ReactNode
   /** 切页签回来时恢复的视口（有记忆时不再重新拟合）；缺省则首次挂载拟合。 */
   initialViewportMatrix?: ViewportMatrix
@@ -112,6 +114,7 @@ export function X6Canvas({
   canvas,
   className,
   style,
+  controlsExtra,
   children,
   initialViewportMatrix,
   onViewportMatrix,
@@ -533,8 +536,8 @@ export function X6Canvas({
     if (canvas.showMiniMap !== false && miniMapRef.current && !graph.getPlugin('minimap')) {
       const mini = new MiniMap({
         container: miniMapRef.current,
-        width: 160,
-        height: 100,
+        width: 120,
+        height: 90,
         padding: 10,
         graphOptions: {
           async: true,
@@ -634,6 +637,7 @@ export function X6Canvas({
         >
           <Maximize2 className="h-3.5 w-3.5" />
         </button>
+        {controlsExtra}
       </div>}
       {canvas.showMiniMap !== false && <div ref={miniMapRef} className="absolute bottom-4 right-4 overflow-hidden rounded-lg border border-border bg-card" />}
       {children}
