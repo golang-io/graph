@@ -5,6 +5,7 @@
  * 落盘时两者合并为 Node.Inputs。无表单字段或复杂 widget 回退 JSON 编辑字面量。
  * 提供 inputSources 时显示「输入」区（见 NodeInputsFields）。
  */
+import { useState } from 'react'
 import { cn } from './cn'
 import { Button, Input, Select, Textarea } from './host-ui'
 import {
@@ -48,7 +49,7 @@ export type GraphNodePropsPanelProps = {
   onChange: (patch: Partial<Pick<GraphNodePropsValue, 'label' | 'config' | 'inputs'>>) => void
   /** 可引用的输入来源（inputSourcesFor 的结果）；缺省时不显示「输入」区 */
   inputSources?: GraphInputSourceOption[]
-  /** 节点各端点当前所在边（须已按 endpoints 经 resolveEndpointSides 补齐）；与 endpoints、onEndpointSidesChange 同时提供时显示「端点方位」 */
+  /** 节点各端点当前所在边（须已按 endpoints 经 resolveEndpointSides 补齐）；与 endpoints、onEndpointSidesChange 同时提供时显示「端点方位」标签页 */
   endpointSides?: EndpointSides
   /** 当前配置下的端点（resolveGraphNodeEndpoints(...)），逐个设置所在边 */
   endpoints?: PanelEndpoints
@@ -75,6 +76,9 @@ export function GraphNodePropsPanel({
   const inputs = node.inputs ?? {}
   // 提供 inputSources 即显示「输入」区（统一允许自定义输入名；无 title 的 Schema 属性作建议槽）。
   const showInputs = inputSources !== undefined
+  const showSides = Boolean(endpointSides && endpoints && onEndpointSidesChange)
+  const [tab, setTab] = useState<'config' | 'sides'>('config')
+  const activeTab = showSides ? tab : 'config'
   const setConfig = (name: string, value: unknown) =>
     onChange({ config: { ...node.config, [name]: value } })
   const raw = (v: unknown) => (v == null ? '' : typeof v === 'string' ? v : JSON.stringify(v, null, 2))
@@ -91,60 +95,83 @@ export function GraphNodePropsPanel({
         ) : null}
       </div>
 
+      {showSides ? (
+        <div role="tablist" aria-label="节点属性分类" className="flex shrink-0 border-b border-border px-3 py-2">
+          <div className="inline-flex h-7 items-center rounded-ui border border-border bg-muted/40 p-0.5 text-xs">
+            {([['config', '配置'], ['sides', '端点方位']] as const).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === key}
+                onClick={() => setTab(key)}
+                className={cn(
+                  'h-full rounded px-2.5 font-medium transition-colors cursor-pointer',
+                  activeTab === key ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3">
-      <label className="flex flex-col gap-1">
-        <span className="text-muted-foreground">节点 ID</span>
-        <span className="font-mono">{node.id}</span>
-      </label>
+        {activeTab === 'sides' && endpointSides && endpoints && onEndpointSidesChange ? (
+          <EndpointSidesSection sides={endpointSides} endpoints={endpoints} onChange={onEndpointSidesChange} />
+        ) : (
+          <>
+            <label className="flex flex-col gap-1">
+              <span className="text-muted-foreground">节点 ID</span>
+              <span className="font-mono">{node.id}</span>
+            </label>
 
-      <label className="flex flex-col gap-1">
-        <span className="text-muted-foreground">名称</span>
-        <Input value={node.label} onChange={(e) => onChange({ label: e.target.value })} className="h-8 text-sm" />
-      </label>
+            <label className="flex flex-col gap-1">
+              <span className="text-muted-foreground">名称</span>
+              <Input value={node.label} onChange={(e) => onChange({ label: e.target.value })} className="h-8 text-sm" />
+            </label>
 
-      {showInputs ? (
-        <NodeInputsFields
-          inputs={inputs}
-          sources={inputSources ?? []}
-          slots={bindingSlotsFromSpec(spec)}
-          onReplace={(next) => onChange({ inputs: next })}
-        />
-      ) : null}
+            {showInputs ? (
+              <NodeInputsFields
+                inputs={inputs}
+                sources={inputSources ?? []}
+                slots={bindingSlotsFromSpec(spec)}
+                onReplace={(next) => onChange({ inputs: next })}
+              />
+            ) : null}
 
-      {/* 条件分支用专用表单编辑 IF / ELIF / ELSE（Cases），不走 InputSchema 通用字段 */}
-      {isSwitch ? (
-        <SwitchConfigFields config={node.config} onReplace={(config) => onChange({ config })} />
-      ) : configFields.length > 0 ? (
-        configFields.map((f) => (
-          <FieldRow
-            key={f.Name}
-            field={f}
-            value={node.config[f.Name]}
-            onCommit={(v) => setConfig(f.Name, v)}
-          />
-        ))
-      ) : (
-        <label className="flex flex-col gap-1">
-          <span className="text-muted-foreground">参数（JSON）</span>
-          <Textarea
-            key={node.id}
-            defaultValue={raw(node.config)}
-            className="min-h-40 font-mono text-xs"
-            onBlur={(e) => {
-              try {
-                onChange({ config: JSON.parse(e.target.value || '{}') })
-              } catch {
-                /* 非法 JSON 忽略本次修改 */
-              }
-            }}
-          />
-        </label>
-      )}
-
-      {endpointSides && endpoints && onEndpointSidesChange ? (
-        <EndpointSidesSection sides={endpointSides} endpoints={endpoints} onChange={onEndpointSidesChange} />
-      ) : null}
-
+            {/* 条件分支用专用表单编辑 IF / ELIF / ELSE（Cases），不走 InputSchema 通用字段 */}
+            {isSwitch ? (
+              <SwitchConfigFields config={node.config} onReplace={(config) => onChange({ config })} />
+            ) : configFields.length > 0 ? (
+              configFields.map((f) => (
+                <FieldRow
+                  key={f.Name}
+                  field={f}
+                  value={node.config[f.Name]}
+                  onCommit={(v) => setConfig(f.Name, v)}
+                />
+              ))
+            ) : (
+              <label className="flex flex-col gap-1">
+                <span className="text-muted-foreground">参数（JSON）</span>
+                <Textarea
+                  key={node.id}
+                  defaultValue={raw(node.config)}
+                  className="min-h-40 font-mono text-xs"
+                  onBlur={(e) => {
+                    try {
+                      onChange({ config: JSON.parse(e.target.value || '{}') })
+                    } catch {
+                      /* 非法 JSON 忽略本次修改 */
+                    }
+                  }}
+                />
+              </label>
+            )}
+          </>
+        )}
       </div>
 
       {onDelete ? (
@@ -189,8 +216,7 @@ function EndpointSidesSection({
     )
   }
   return (
-    <div className="flex flex-col gap-2 border-t border-border pt-3">
-      <span className="text-sm font-semibold">端点方位</span>
+    <div className="flex flex-col gap-2">
       {endpoints.inputs.map((ep) => row(ep, 'in'))}
       {endpoints.outputs.map((ep) => row(ep, 'out'))}
     </div>
