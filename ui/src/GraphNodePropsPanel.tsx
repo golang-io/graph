@@ -1,11 +1,13 @@
 /**
  * GraphNodePropsPanel — 通用节点属性浮层，放入 GraphWorkbench propsPanel 插槽。
  *
+ * 顶部固定节点说明、节点 ID 与名称，下面只有一层页签：配置 / 端点方位 / 配置与输入绑定。
  * 表单由 NodeSpec.InputSchema（properties 有 title）编辑字面量；绑定区编辑引用。
  * 落盘时两者合并为 Node.Inputs。无表单字段或复杂 widget 回退 JSON 编辑字面量。
- * 提供 inputSources 时显示「输入」区（见 NodeInputsFields）。
+ * 提供 inputSources 时显示「输入」区（见 NodeInputsFields）；「配置与输入绑定」展示同一份 Node.Inputs 拆分出的原始 JSON。
  */
 import { useState } from 'react'
+import { X } from 'lucide-react'
 import { cn } from './cn'
 import { Button, Input, Select, Textarea } from './host-ui'
 import {
@@ -56,8 +58,12 @@ export type GraphNodePropsPanelProps = {
   onEndpointSidesChange?: (sides: EndpointSides) => void
   onDelete?: () => void
   onClose?: () => void
+  /** 只读查看：禁用编辑控件，配置与输入绑定仍可查看、复制 */
+  readOnly?: boolean
   className?: string
 }
+
+type PanelTab = 'config' | 'sides' | 'raw'
 
 export function GraphNodePropsPanel({
   node,
@@ -69,6 +75,7 @@ export function GraphNodePropsPanel({
   inputSources,
   onDelete,
   onClose,
+  readOnly,
   className,
 }: GraphNodePropsPanelProps) {
   const configFields = formFieldsFromSpec(spec)
@@ -77,104 +84,119 @@ export function GraphNodePropsPanel({
   // 提供 inputSources 即显示「输入」区（统一允许自定义输入名；无 title 的 Schema 属性作建议槽）。
   const showInputs = inputSources !== undefined
   const showSides = Boolean(endpointSides && endpoints && onEndpointSidesChange)
-  const [tab, setTab] = useState<'config' | 'sides'>('config')
-  const activeTab = showSides ? tab : 'config'
+  const [tab, setTab] = useState<PanelTab>('config')
+  const activeTab = tab === 'sides' && !showSides ? 'config' : tab
   const setConfig = (name: string, value: unknown) =>
     onChange({ config: { ...node.config, [name]: value } })
   const raw = (v: unknown) => (v == null ? '' : typeof v === 'string' ? v : JSON.stringify(v, null, 2))
+  const rawInputs = JSON.stringify({ config: node.config, inputs }, null, 2)
+  const tabs: [PanelTab, string][] = [['config', '配置']]
+  if (showSides) tabs.push(['sides', '端点方位'])
+  tabs.push(['raw', '配置与输入绑定'])
 
   return (
     // h-full：与画布等高；内容区 flex-1 + overflow-auto，超出时面板内部滚动
     <div className={cn('flex h-full min-h-0 flex-col rounded-ui border border-border bg-card text-xs shadow-lg', className)}>
-      <div className="flex shrink-0 items-center justify-between border-b border-border px-3 py-2">
+      <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2">
         <span className="text-sm font-semibold">{spec?.Name || node.nodeType}</span>
+        <span className="font-mono text-xs font-normal text-muted-foreground">节点 ID: {node.id}</span>
+      </div>
+
+      <label className="flex shrink-0 items-center gap-2 px-3 py-2">
+        <span className="shrink-0 text-muted-foreground">名称</span>
+        <Input value={node.label} disabled={readOnly} onChange={(e) => onChange({ label: e.target.value })}
+          className="h-8 min-w-0 flex-1 text-sm" />
+      </label>
+
+      <div role="tablist" aria-label="节点属性分类" className="flex shrink-0 items-center gap-3 border-b border-border px-3">
+        {tabs.map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === key}
+            onClick={() => setTab(key)}
+            className={cn(
+              'h-9 border-b-2 px-1 font-medium transition-colors cursor-pointer',
+              activeTab === key ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground',
+            )}
+          >
+            {label}
+          </button>
+        ))}
         {onClose ? (
-          <button type="button" className="text-muted-foreground hover:text-foreground" onClick={onClose}>
-            关闭
+          <button type="button" title="关闭" aria-label="关闭"
+            className="ml-auto text-muted-foreground hover:text-foreground" onClick={onClose}>
+            <X className="h-4 w-4" />
           </button>
         ) : null}
       </div>
 
-      {showSides ? (
-        <div role="tablist" aria-label="节点属性分类" className="flex shrink-0 border-b border-border px-3 py-2">
-          <div className="inline-flex h-7 items-center rounded-ui border border-border bg-muted/40 p-0.5 text-xs">
-            {([['config', '配置'], ['sides', '端点方位']] as const).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                role="tab"
-                aria-selected={activeTab === key}
-                onClick={() => setTab(key)}
-                className={cn(
-                  'h-full rounded px-2.5 font-medium transition-colors cursor-pointer',
-                  activeTab === key ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground',
-                )}
-              >
-                {label}
-              </button>
-            ))}
+      {activeTab === 'raw' ? (
+        <div className="flex min-h-0 flex-1 flex-col gap-2 p-3">
+          <div className="flex shrink-0 items-center justify-between gap-2">
+            <span className="font-semibold">Node.Inputs 原始数据</span>
+            <Button type="button" variant="outline" size="sm"
+              onClick={() => { if (navigator.clipboard) void navigator.clipboard.writeText(rawInputs).catch(() => {}) }}>
+              复制 JSON
+            </Button>
           </div>
+          <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-all rounded-ui border border-border bg-muted/40 p-3 font-mono text-xs">
+            {rawInputs}
+          </pre>
         </div>
-      ) : null}
-
-      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3">
-        {activeTab === 'sides' && endpointSides && endpoints && onEndpointSidesChange ? (
-          <EndpointSidesSection sides={endpointSides} endpoints={endpoints} onChange={onEndpointSidesChange} />
-        ) : (
-          <>
-            <label className="flex flex-col gap-1">
-              <span className="text-muted-foreground">节点 ID</span>
-              <span className="font-mono">{node.id}</span>
-            </label>
-
-            <label className="flex flex-col gap-1">
-              <span className="text-muted-foreground">名称</span>
-              <Input value={node.label} onChange={(e) => onChange({ label: e.target.value })} className="h-8 text-sm" />
-            </label>
-
-            {showInputs ? (
-              <NodeInputsFields
-                inputs={inputs}
-                sources={inputSources ?? []}
-                slots={bindingSlotsFromSpec(spec)}
-                onReplace={(next) => onChange({ inputs: next })}
-              />
-            ) : null}
-
-            {/* 条件分支用专用表单编辑 IF / ELIF / ELSE（Cases），不走 InputSchema 通用字段 */}
-            {isSwitch ? (
-              <SwitchConfigFields config={node.config} onReplace={(config) => onChange({ config })} />
-            ) : configFields.length > 0 ? (
-              configFields.map((f) => (
-                <FieldRow
-                  key={f.Name}
-                  field={f}
-                  value={node.config[f.Name]}
-                  onCommit={(v) => setConfig(f.Name, v)}
-                />
-              ))
+      ) : (
+        <fieldset disabled={readOnly} className="flex min-h-0 flex-1 flex-col border-0 p-0">
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3">
+            {activeTab === 'sides' && endpointSides && endpoints && onEndpointSidesChange ? (
+              <EndpointSidesSection sides={endpointSides} endpoints={endpoints} onChange={onEndpointSidesChange} />
             ) : (
-              <label className="flex flex-col gap-1">
-                <span className="text-muted-foreground">参数（JSON）</span>
-                <Textarea
-                  key={node.id}
-                  defaultValue={raw(node.config)}
-                  className="min-h-40 font-mono text-xs"
-                  onBlur={(e) => {
-                    try {
-                      onChange({ config: JSON.parse(e.target.value || '{}') })
-                    } catch {
-                      /* 非法 JSON 忽略本次修改 */
-                    }
-                  }}
-                />
-              </label>
-            )}
-          </>
-        )}
-      </div>
+              <>
+                {showInputs ? (
+                  <NodeInputsFields
+                    inputs={inputs}
+                    sources={inputSources ?? []}
+                    slots={bindingSlotsFromSpec(spec)}
+                    onReplace={(next) => onChange({ inputs: next })}
+                  />
+                ) : null}
 
-      {onDelete ? (
+                {/* 条件分支用专用表单编辑 IF / ELIF / ELSE（Cases），不走 InputSchema 通用字段 */}
+                {isSwitch ? (
+                  <SwitchConfigFields config={node.config} onReplace={(config) => onChange({ config })} />
+                ) : configFields.length > 0 ? (
+                  configFields.map((f) => (
+                    <FieldRow
+                      key={f.Name}
+                      field={f}
+                      value={node.config[f.Name]}
+                      onCommit={(v) => setConfig(f.Name, v)}
+                    />
+                  ))
+                ) : (
+                  <label className="flex flex-col gap-1">
+                    <span className="text-muted-foreground">参数（JSON）</span>
+                    <Textarea
+                      key={node.id}
+                      defaultValue={raw(node.config)}
+                      className="min-h-40 font-mono text-xs"
+                      onBlur={(e) => {
+                        try {
+                          onChange({ config: JSON.parse(e.target.value || '{}') })
+                        } catch {
+                          /* 非法 JSON 忽略本次修改 */
+                        }
+                      }}
+                    />
+                  </label>
+                )}
+              </>
+            )}
+          </div>
+        </fieldset>
+      )}
+
+      {onDelete && !readOnly ? (
         <div className="shrink-0 border-t border-border p-3">
           <Button type="button" variant="outline" className="w-full text-destructive" onClick={onDelete}>
             删除节点
