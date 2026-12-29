@@ -485,7 +485,7 @@ export function GraphInputsFields({
                   <div key={idx} className="space-y-1">
                     <div className="flex flex-nowrap items-center gap-1.5">
                       <Input
-                        className="h-8 w-28 shrink-0 font-mono text-xs"
+                        className="h-8 min-w-0 flex-1 font-mono text-xs"
                         placeholder="参数名"
                         aria-label={`参数名 ${idx + 1}`}
                         value={f.name}
@@ -527,6 +527,7 @@ export function GraphInputsFields({
                       <SchemaEditor
                         schema={f.schema}
                         onChange={(next) => replaceAt(idx, { ...f, schema: next })}
+                        showType={false}
                       />
                     ) : null}
                   </div>

@@ -54,10 +54,13 @@ export function SchemaEditor({
   schema,
   onChange,
   depth = 0,
+  showType = true,
 }: {
   schema: GraphJSONSchema
   onChange: (next: GraphJSONSchema) => void
   depth?: number
+  /** 外层声明行已有类型选择时去掉根层重复的一行；items / properties 的嵌套层仍保留类型选择。 */
+  showType?: boolean
 }) {
   const typ = primaryType(schema)
   const props = schema.properties ?? {}
@@ -125,13 +128,15 @@ export function SchemaEditor({
       className={`space-y-1.5 rounded border border-border/60 bg-muted/20 p-2 ${depth > 0 ? 'ml-2' : ''}`}
     >
       <div className="flex flex-wrap items-center gap-1.5">
-        <Select
-          aria-label="类型"
-          value={typ}
-          options={TYPE_OPTIONS}
-          onChange={(v) => onChange(schemaForType(v, schema))}
-          className="h-7 w-36 text-xs"
-        />
+        {showType ? (
+          <Select
+            aria-label="类型"
+            value={typ}
+            options={TYPE_OPTIONS}
+            onChange={(v) => onChange(schemaForType(v, schema))}
+            className="h-7 w-36 text-xs"
+          />
+        ) : null}
         <Input
           className="h-7 min-w-0 flex-1 text-xs"
           placeholder="说明（可选）"
