@@ -122,10 +122,10 @@ export function rememberDebugSession(graphID: string, session: Partial<GraphDebu
 }
 
 /**
- * Task 是否整体处于 WAITING 状态（可能为调试挂起，也可能为 subgraph 子任务等待或 join 汇合等待）。
+ * Task 是否整体处于 WAITING 状态（调试、子任务、汇合或外部事件等待）。
  * 注意：仅凭此状态不能判定为调试挂起；需结合 `overlayIsPausedOrDebugWaiting` 区分「调试挂起」与「任务仍在推进」。
  *
- * Reports whether `Task.Status` is `WAITING` (could be debug wait, subgraph wait, or join wait).
+ * Reports whether `Task.Status` is `WAITING`.
  */
 export function overlayIsHung(snap?: Pick<GraphTaskSnapshot, 'Task'> | null): boolean {
   return (snap?.Task.Status ?? '').toUpperCase() === 'WAITING'
@@ -134,6 +134,18 @@ export function overlayIsHung(snap?: Pick<GraphTaskSnapshot, 'Task'> | null): bo
 /** 返回所有停在调试关口（WaitReason === 'debug'）上的 Run。 */
 export function overlayDebugWaitingRuns(snap?: Partial<Pick<GraphTaskSnapshot, 'Runs'>> | null): GraphRun[] {
   return (snap?.Runs ?? []).filter((r) => r.Status === 'WAITING' && r.WaitReason === 'debug')
+}
+
+/** 按分支读取运行时实际订阅的键。其他分支仍在执行时，Task 整体可以是 RUNNING。 */
+export function overlayExternalWaits(snap?: Pick<GraphTaskSnapshot, 'Runs'> | null) {
+  return (snap?.Runs ?? []).flatMap((run) => {
+    if (run.Status !== 'WAITING' || run.WaitReason !== 'external') return []
+    const state = run.State
+    const keys = state && typeof state === 'object' && 'Keys' in state && Array.isArray(state.Keys)
+      ? state.Keys.filter((key): key is string => typeof key === 'string' && !key.startsWith('manual:'))
+      : []
+    return [{ run, keys }]
+  })
 }
 
 /**

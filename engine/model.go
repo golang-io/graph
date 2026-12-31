@@ -139,8 +139,7 @@ func CloneValue(v any) any {
 func cloneMap(m map[string]any) map[string]any { return CloneMap(m) }
 
 // WaitReason 说明 Run 为什么不在执行，是 Run.WaitReason 的取值，只在 WAITING 时非空。
-// 等待结束（子任务结果到达、调试放行）在处理对应事件的 Apply 内直接继续推进，不经过中间状态。
-// 只有下面三种等待，全部由内核产生：Executor 同步返回，Controller 只能经 Effect 启动子 Task，节点无法自行挂起 Run。
+// 外部事件唤醒只重新调度当前活动节点，不放行调试等待，也不消耗重试次数。
 //
 // WaitReason tells why a Run is not executing; empty means not waiting.
 type WaitReason string
@@ -149,6 +148,7 @@ const (
 	WaitJoin     WaitReason = "join"     // fork 后等待子 Run 汇合（父 Run 上）
 	WaitSubgraph WaitReason = "subgraph" // 子图 / map 节点：等待子 Task 结束
 	WaitDebug    WaitReason = "debug"    // 暂停、单步或断点：在进入节点前停住，由 Resume 放行
+	WaitExternal WaitReason = "external" // 按事件键或截止时间等待重新检查条件
 )
 
 // Run 是 Task 中当前调度的执行单元（表 tb_graph_run）。
@@ -157,7 +157,7 @@ const (
 // 状态含义：
 //   - PENDING：待执行当前活动节点（AvailableAt 未到表示重试延迟）
 //   - RUNNING：正在执行
-//   - WAITING：等待汇合、子任务或调试放行，WaitReason 说明原因
+//   - WAITING：等待汇合、子任务、外部事件或调试放行，WaitReason 说明原因
 //   - 终态：SUCCEEDED（到达 end 或汇合点）、FAILED、CANCELED、SKIPPED（any 汇合的落选分支）
 //
 // Run is the scheduling unit of a Task (table tb_graph_run).
@@ -172,7 +172,7 @@ type Run struct {
 	FromEdgeID string          `gorm:"column:FromEdgeID;size:64" json:"FromEdgeID,omitempty"`
 	Seq        int64           `gorm:"column:Seq" json:"Seq"`
 	Outputs    Outputs         `gorm:"column:Outputs;serializer:graphjson" json:"Outputs"`         // 本路径上各节点的输出
-	State      json.RawMessage `gorm:"column:State;serializer:graphjson" json:"State,omitempty"`   // 当前节点访问中上一次 Control 返回的完整状态
+	State      json.RawMessage `gorm:"column:State;serializer:graphjson" json:"State,omitempty"`   // 本次访问的 Controller 状态或活动节点外部等待记录
 	Output     map[string]any  `gorm:"column:Output;serializer:graphjson" json:"Output,omitempty"` // 节点通过 Finish 结束 Run 时的输出
 
 	// Arrivals 记录 Merge(all) 节点已到达入边的节点输出（入边 ID → Outputs）。
@@ -181,7 +181,7 @@ type Run struct {
 	// 调度。
 	Status      graph.StatusCode `gorm:"column:Status;size:16;index:IdxRunTask,priority:2" json:"Status"`
 	WaitReason  WaitReason       `gorm:"column:WaitReason;size:16" json:"WaitReason,omitempty"`
-	AvailableAt int64            `gorm:"column:AvailableAt" json:"AvailableAt,omitempty"` // Unix 毫秒；PENDING 时不早于该时刻执行
+	AvailableAt int64            `gorm:"column:AvailableAt" json:"AvailableAt,omitempty"` // Unix 毫秒；PENDING 的最早执行时间，external 的复查截止时间（0 不限）
 	// Attempt 是当前节点访问的第几次尝试，从 1 开始；只由内核修改，只在业务重试时加 1。
 	Attempt   int       `gorm:"column:Attempt" json:"Attempt"`
 	Error     string    `gorm:"column:Error" json:"Error,omitempty"`

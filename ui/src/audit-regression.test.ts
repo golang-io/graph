@@ -7,6 +7,7 @@ import {
   isDebugInjectActive,
   mergeOverlaySnapshot,
   overlayDebugWaitingRuns,
+  overlayExternalWaits,
   overlayIsHung,
   overlayIsPausedOrDebugWaiting,
   overlayIsRunning,
@@ -63,6 +64,18 @@ describe('run-overlay', () => {
     const raw = { ...snap('t', 'WAITING'), Runs: null } as unknown as GraphTaskSnapshot
     const got = applyWatchEvent(null, { Snapshot: raw })
     expect(got?.Runs).toEqual([])
+  })
+
+  it('tracks external waits per visit across watch deltas without exposing internal manual keys', () => {
+    const full = snap('t', 'RUNNING')
+    const a = { TaskID: 't', RunID: 'a', NodeID: 'waitA', Seq: 2, Status: 'WAITING' as const, WaitReason: 'external',
+      State: { Keys: ['manual:a:2', 'ready:A'] } }
+    const b = { ...a, RunID: 'b', NodeID: 'waitB', State: { Keys: ['manual:b:2'] } }
+    full.Runs = [a, b, { ...a, RunID: 'c', WaitReason: 'join' }]
+    expect(overlayExternalWaits(full)).toEqual([{ run: a, keys: ['ready:A'] }, { run: b, keys: [] }])
+    expect(overlayIsPausedOrDebugWaiting(full)).toBe(false)
+    const next = applyWatchEvent(full, { Runs: [{ ...a, Status: 'PENDING' }] })
+    expect(overlayExternalWaits(next)).toEqual([{ run: b, keys: [] }])
   })
 
   it('detects hung waiting tasks and distinguishes subgraph/join waiting from debug pause', () => {

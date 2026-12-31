@@ -2,7 +2,7 @@
 
 返回已注册的节点类型说明，供前端生成节点库、属性面板与端点句柄。内置控制节点的 `ID` 以 `__INNER__.` 开头。
 
-默认注册表只含控制节点与 `template`、`code`、`reduce`；`http`、`llm` 只有在业务应用显式注册（`builtin.HTTPNode{}`、`builtin.LLMNode{Invoke: …}`）后才出现在列表中。下方示例为演示程序注册了 `http` 与 `llm` 后的结果。
+默认注册表包含控制节点与 `template`、`code`、`reduce`、`manual_wait`。仅 `http`、`llm` 需要显式注册（`builtin.HTTPNode{}`、`builtin.LLMNode{Invoke: …}`）。手动等待节点的用法见 [唤醒等待中的节点](wake-task.md)。
 
 - 路径：`/node-specs`
 - Method：`GET`

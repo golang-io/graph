@@ -26,7 +26,38 @@ const recoverBatch = 500
 // recoverOnce 执行一轮恢复扫描，返回各项遇到的错误（不因一项失败而跳过其他项）。
 // 引擎关闭（stop 已取消）后各项在处理下一行前退出：剩余的行状态不变，由下一轮扫描（本进程重启后或其他进程）处理。
 func (e *Engine) recoverOnce() error {
-	return errors.Join(e.reclaimExpired(), e.redeliverChildDone(), e.redeliverCancel())
+	return errors.Join(e.reclaimExpired(), e.wakeDue(), e.redeliverChildDone(), e.redeliverCancel())
+}
+
+// wakeDue 复用 IdxRunClaim 的时间范围和恢复周期，排除无期限等待。
+// 只读取已到期的调度记录；同一 Task 的到期分支在一次写回事务中统一复核。
+func (e *Engine) wakeDue() error {
+	now := e.cfg.Now().UnixMilli()
+	var errs []error
+	for after := ""; !e.stopping(); {
+		var ids []string
+		err := e.cfg.DB.Model(&DurableRun{}).Distinct("TaskID").
+			Where(map[string]any{"EngineKind": engine.KindDurable, "Status": graph.WAITING, "WaitReason": engine.WaitExternal}).
+			Where(clause.Gt{Column: engine.Col("AvailableAt"), Value: 0}).
+			Where(clause.Lte{Column: engine.Col("AvailableAt"), Value: now}).
+			Where(clause.Gt{Column: engine.Col("TaskID"), Value: after}).
+			Order(engine.Asc("TaskID")).Limit(recoverBatch).Pluck("TaskID", &ids).Error
+		if err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		for _, id := range ids {
+			if e.stopping() {
+				break
+			}
+			b, err := e.post(id, kernel.WakeDue{})
+			errs = e.keep(errs, b, err)
+			after = id
+		}
+		if len(ids) < recoverBatch {
+			break
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // stopping 报告引擎是否正在关闭；恢复扫描据此提前结束。

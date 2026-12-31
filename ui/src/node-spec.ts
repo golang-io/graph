@@ -12,6 +12,7 @@ import {
   GitMerge,
   Globe,
   Network,
+  Pause,
   Play,
   Repeat,
   ShieldAlert,
@@ -133,6 +134,7 @@ export type GraphNodeSpec = {
 
 const icons: Record<string, LucideIcon> = {
   play: Play,
+  pause: Pause, // 手动等待节点沿用目录指定的图标。
   braces: Braces,
   'git-branch': GitBranch,
   'git-merge': GitMerge,

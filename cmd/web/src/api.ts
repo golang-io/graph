@@ -16,7 +16,7 @@ import type {
 type List<T> = { Data: T[] }
 
 /**
- * POST /tasks 与控制动作（resume / pause / cancel）的回执。
+ * POST /tasks 与控制动作（resume / wake / pause / cancel）的回执。
  * Version 是 Task 写回计数；GraphVersion 是执行的图定义版本号（执行临时图时省略）。
  * 对已结束的 Task 发控制动作时返回 202，Status 为当前终态。
  */
@@ -83,6 +83,9 @@ export const api = {
   /** 放行暂停、单步或断点上的 Run，或动态更新调试选项（POST /tasks/{id}/resume，空请求体即普通恢复）。 */
   resume: (taskID: string, req?: GraphResumeRequest) =>
     send<Receipt>(`${taskURL(taskID)}/resume`, 'POST', req ?? {}),
+  /** 只唤醒所选分支的本次访问，不使用同键广播；结果由现有 SSE 订阅推送。 */
+  wake: (taskID: string, RunID: string, Seq: number) =>
+    send<Receipt>(`${taskURL(taskID)}/wake`, 'POST', { RunID, Seq }),
   /** 暂停正在运行的 Task（POST /tasks/{id}/pause）。 */
   pause: (taskID: string) => send<Receipt>(`${taskURL(taskID)}/pause`, 'POST', {}),
   /** 取消未结束的 Task（POST /tasks/{id}/cancel）。 */

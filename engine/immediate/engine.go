@@ -105,8 +105,8 @@ func New(cfg engine.EngineConfig, opt Options) *Engine {
 	}
 }
 
-// Execute 在内存中执行一张图（不读写数据库），直到 Task 结束或停在调试等待上，返回此时的快照；
-// 返回后引擎关闭，停在调试等待上的 Task 随之取消。子图通过 cfg.ResolveGraph 解析。供测试与示例使用。
+// Execute 在内存中执行一张图，直至结束、调试等待或无限期外部等待，返回此时的快照。
+// 返回后引擎关闭，未完成任务随之取消。需要后续唤醒时应使用 Start 和 Signal。
 func Execute(ctx context.Context, cfg engine.EngineConfig, req engine.StartRequest) (engine.TaskSnapshot, error) {
 	cfg.DB = nil
 	e := New(cfg, DefaultOptions())
@@ -242,7 +242,7 @@ func (e *Engine) evictRetained(id string) {
 	}
 }
 
-// Signal 投递取消、暂停或恢复。Task 已结束时返回当前状态的回执，不报错；
+// Signal 投递取消、暂停、恢复或外部唤醒。Task 已结束时返回当前状态的回执，不报错；
 // 控制事件不满足前提（已暂停、没有可放行的 Run 等）时返回 ErrConflict / ErrInvalid，Task 照常执行。
 func (e *Engine) Signal(ctx context.Context, taskID string, sig engine.Signal) (engine.Receipt, error) {
 	if err := ctx.Err(); err != nil {

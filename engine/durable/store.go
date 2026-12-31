@@ -370,8 +370,15 @@ func (e *Engine) writeChanges(tx *gorm.DB, prev []DurableRun, ch kernel.Changes,
 		if row.Seq != o.Seq || row.Attempt != o.Attempt {
 			row.LostCount = 0
 		}
-		res := tx.Model(&row).Where(map[string]any{"Status": o.Status, "LeaseToken": o.LeaseToken}).
-			Select("*").Omit("RunID", "CreatedAt").Updates(&row)
+		update := tx.Model(&row).Where(map[string]any{"Status": o.Status, "LeaseToken": o.LeaseToken})
+		if row.Status == graph.RUNNING {
+			// 提前唤醒只更新执行中的事件记录；续租和保存活动结果不锁 Task，
+			// 不能用读取时的 LeaseUntil 或 Result 覆盖 worker 的并发写入。
+			update = update.Select("State")
+		} else {
+			update = update.Select("*").Omit("RunID", "CreatedAt")
+		}
+		res := update.Updates(&row)
 		if res.Error != nil {
 			return nil, res.Error
 		}

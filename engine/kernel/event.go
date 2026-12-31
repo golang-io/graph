@@ -67,12 +67,27 @@ type Cancel struct {
 	Reason string
 }
 
-// SignalEvent 把 Engine.Signal 转为对应的控制事件（Cancel / Pause / Resume），供各引擎共用。
+// WakeDue 由引擎定时调度，内核按当前截止时间复核，旧定时器不能提前唤醒新一轮等待。
+type WakeDue struct{}
+
+// wake 只由校验后的外部信号生成，不能用空键模拟到期。
+type wake struct {
+	key         string
+	version     int64
+	waitingKind string
+}
+
+// SignalEvent 把 Engine.Signal 转为对应的控制事件，供各引擎共用。
 // resume 的 Signal.Resume 为 nil 时按普通恢复处理；种类未知时返回 ErrInvalid。
 //
 // SignalEvent maps an engine.Signal to the kernel control event.
 func SignalEvent(sig engine.Signal) (Event, error) {
 	switch sig.Kind {
+	case engine.SignalWake:
+		if !node.ValidWaitKey(sig.WaitKey) || sig.WakeVersion < 0 {
+			return nil, fmt.Errorf("%w: wake requires WaitKey and non-negative WakeVersion", engine.ErrInvalid)
+		}
+		return wake{key: sig.WaitKey, version: sig.WakeVersion, waitingKind: sig.WaitingKind}, nil
 	case engine.SignalCancel:
 		return Cancel{Reason: sig.Reason}, nil
 	case engine.SignalPause:
@@ -94,3 +109,5 @@ func (ChildDone) isEvent()    {}
 func (Resume) isEvent()       {}
 func (Pause) isEvent()        {}
 func (Cancel) isEvent()       {}
+func (wake) isEvent()         {}
+func (WakeDue) isEvent()      {}

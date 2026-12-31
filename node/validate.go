@@ -113,6 +113,10 @@ func (r *Registry) CheckOutput(n graph.Node, out NodeOutput) error {
 	if err := out.ValidateShape(); err != nil {
 		return fmt.Errorf("graph: node %q: %w", n.ID, err)
 	}
+	// 等待后由 worker 重新执行；内联节点没有独立的活动调度阶段。
+	if out.Effect != nil && strings.TrimSpace(out.Effect.Kind) == EffectWait && r.Inline(n.Kind) {
+		return fmt.Errorf("graph: node %q: wait requires an activity", n.ID)
+	}
 	if _, ok := r.nodes[n.Kind].(Controller); !ok {
 		if len(out.State) > 0 {
 			return fmt.Errorf("graph: node %q: State is only allowed for Controller", n.ID)

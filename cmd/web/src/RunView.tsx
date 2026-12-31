@@ -48,6 +48,7 @@ import {
   libraryDefaultConfig,
   loadStoredGraphHistory,
   overlayDebugWaitingRuns,
+  overlayExternalWaits,
   overlayIsHung,
   overlayIsRunning,
   packSpecOf,
@@ -212,6 +213,7 @@ export default function RunView({ doc, pack, onSaved, workflowSelector }: Props)
   // watchTaskID 仅在需要 SSE 实时订阅时非空；查看已结束的历史任务时直接设置 snap
   const [watchTaskID, setWatchTaskID] = useState('')
   const [snap, setSnap] = useState<GraphTaskSnapshot | null>(null)
+  const [waking, setWaking] = useState('')
   const [error, setError] = useState('')
 
   // 底部多页签面板状态：执行明细 / 输入输出 / 执行列表
@@ -409,6 +411,21 @@ export default function RunView({ doc, pack, onSaved, workflowSelector }: Props)
     }
     return out
   }, [injects, nodeById])
+
+  // 以快照中的分支为准，不能用 Task 总状态或当前编辑中的图判断等待类型。
+  const externalWaits = useMemo(() => overlayExternalWaits(snap), [snap])
+  const wake = async ({ TaskID, RunID, Seq }: GraphRun) => {
+    if (waking || TaskID !== watchTaskID) return
+    setWaking(RunID)
+    setError('')
+    try {
+      await api.wake(TaskID, RunID, Seq)
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setWaking('')
+    }
+  }
 
   // 当前停在调试关口（WaitReason === 'debug'）上的所有 Run
   const debugWaitingRuns = useMemo(() => overlayDebugWaitingRuns(snap), [snap])
@@ -1717,6 +1734,32 @@ export default function RunView({ doc, pack, onSaved, workflowSelector }: Props)
           </>
         ) : null}
       </div>
+
+      {/* 外部等待独立于调试暂停；业务节点只显示等待条件，禁止以手动操作代替业务结论。 */}
+      {externalWaits.length > 0 && (
+        <div className="flex max-h-32 shrink-0 flex-wrap items-center gap-x-5 gap-y-2 overflow-y-auto border-b border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs">
+          <span className="inline-flex items-center gap-1 font-semibold text-amber-700 dark:text-amber-300">
+            <Clock className="h-3.5 w-3.5" />等待外部事件（{externalWaits.length}）
+          </span>
+          {externalWaits.map(({ run, keys }) => {
+            const node = nodeById.get(run.NodeID)
+            return (
+              <div key={run.RunID} className="inline-flex min-w-0 items-center gap-2" title={`Run ${run.RunID} · Seq ${run.Seq}`}>
+                <span className="truncate">{node?.Name || run.NodeID}</span>
+                {keys.length > 0 && <code className="max-w-64 truncate" title={keys.join(' / ')}>{keys.join(' / ')}</code>}
+                {run.AvailableAt ? <span>{new Date(run.AvailableAt).toLocaleString()} 复查</span> : null}
+                {node?.Kind === 'manual_wait' && (
+                  <button type="button" disabled={!!waking || run.TaskID !== watchTaskID}
+                    onClick={() => wake(run)} aria-label={`唤醒 ${node.Name || run.NodeID}`}
+                    className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-ui bg-primary px-2 text-primary-foreground hover:bg-primary/90 disabled:opacity-50">
+                    <Zap className="h-3.5 w-3.5" />{waking === run.RunID ? '唤醒中…' : '唤醒'}
+                  </button>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      )}
 
       {/* 在线 DEBUG 挂起状态横幅：当任务停在断点、单步或暂停时醒目提示并提供快捷单步/继续控制 */}
       {isPausedOrDebugWaiting ? (

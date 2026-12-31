@@ -215,8 +215,12 @@ export type GraphRun = {
   Seq: number
   Attempt?: number
   Status: GraphStatus
-  /** 等待原因：join（汇合）/ subgraph（子任务）/ debug（暂停、单步、断点） */
+  /** 等待原因：join（汇合）/ subgraph（子任务）/ debug（调试）/ external（外部事件） */
   WaitReason?: string
+  /** 控制节点状态或本次外部等待的订阅记录；仅在 external 等待时读取 Keys。 */
+  State?: unknown
+  /** 外部等待复查截止时间，Unix 毫秒；缺省表示无限期等待。 */
+  AvailableAt?: number
   Error?: string
   /** 本路径上各节点的输出：节点ID → 输出名 → 值 */
   Outputs?: Record<string, Record<string, unknown>>

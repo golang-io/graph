@@ -152,7 +152,8 @@ func (st *state) hasTriggered(nodeID, excludeRunID string) bool {
 			case graph.PENDING, graph.RUNNING:
 				return true
 			case graph.WAITING:
-				if other.WaitReason == engine.WaitDebug || other.WaitReason == engine.WaitSubgraph {
+				// 只有 join 等待尚未通过门控，外部条件等待不能重复进入。
+				if other.WaitReason != engine.WaitJoin {
 					return true
 				}
 			}

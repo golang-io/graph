@@ -35,7 +35,7 @@ type task struct {
 	ready   map[string]kernel.ExecuteActivity // 待派发的活动节点（RunID → 命令）
 	running int                               // 本 Task 执行中的活动节点数（含已取消但尚未返回的）
 	cancels map[string]context.CancelFunc     // RunID → 执行中节点的取消函数
-	timer   *time.Timer                       // 最早一个未到期重试的唤醒定时器
+	timer   *time.Timer                       // 重试与外部等待共用最早的截止时间
 	notify  []kernel.NotifyParent             // Task 结束时、写库之后才投递给父 Task
 	// awaiting 是内存中的等待关系（RunID → Slot → 子 TaskID），作为 Env.Awaiting 传给 Apply；
 	// 内核只读它，增减由保存 Changes.Released 与执行 StartChild 时维护。
@@ -322,12 +322,22 @@ func (t *task) launch(cmd kernel.ExecuteActivity) {
 	})
 }
 
-// arm 按待派发命令中最早的未到期 NotBefore（重试间隔）设置定时唤醒；没有未到期的命令时不设定时器。
+// arm 共用一个定时器。外部等待到期须交回内核复查，不能直接派发 WAITING。
 func (t *task) arm(now time.Time) {
 	var at time.Time
+	fire := t.box.kick
 	for _, c := range t.ready {
 		if c.NotBefore.After(now) && (at.IsZero() || c.NotBefore.Before(at)) {
 			at = c.NotBefore
+		}
+	}
+	for _, r := range t.runs {
+		if r.WaitReason != engine.WaitExternal || r.AvailableAt <= 0 {
+			continue
+		}
+		if at.IsZero() || r.AvailableAt < at.UnixMilli() {
+			at = time.UnixMilli(r.AvailableAt)
+			fire = func() { t.box.put(message{ev: kernel.WakeDue{}}) }
 		}
 	}
 	if t.timer != nil {
@@ -335,7 +345,7 @@ func (t *task) arm(now time.Time) {
 		t.timer = nil
 	}
 	if !at.IsZero() {
-		t.timer = time.AfterFunc(at.Sub(now), t.box.kick)
+		t.timer = time.AfterFunc(at.Sub(now), fire)
 	}
 }
 
@@ -367,7 +377,7 @@ func (t *task) receipt() engine.Receipt {
 	return engine.TaskReceipt(t.t)
 }
 
-// idle 报告 Task 是否已到达终态或停在调试等待上，并返回下一次变化的通知 channel（不深拷贝快照）。
+// idle 供一次性 Execute 使用：没有可外部投递信号的句柄时，遇到无限期等待返回快照。
 func (t *task) idle() (bool, <-chan struct{}) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -380,7 +390,7 @@ func (t *task) idle() (bool, <-chan struct{}) {
 		case graph.PENDING, graph.RUNNING:
 			return false, t.changed
 		case graph.WAITING:
-			parked = parked || r.WaitReason == engine.WaitDebug
+			parked = parked || r.WaitReason == engine.WaitDebug || (r.WaitReason == engine.WaitExternal && r.AvailableAt == 0)
 		}
 	}
 	return parked, t.changed

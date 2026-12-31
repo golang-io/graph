@@ -2,7 +2,8 @@
 //
 // 核心节点（Nodes 返回，service.NewNodeRegistry 总会装入）：
 //   - 控制节点（种类 ID 带 __INNER__. 前缀）：Start、End、Switch、Merge、Parallel、Map、SubGraph、StopError
-//   - 活动节点：Template、Code、Reduce
+//   - 内联模板节点：Template
+//   - 活动节点：Code、Reduce、ManualWait
 //
 // 可选节点（会访问外部系统，需调用方显式注册）：HTTPNode、LLMNode（LLMNode.Invoke 由业务应用注入模型调用）。
 //

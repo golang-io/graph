@@ -89,7 +89,7 @@ func (env Env) newID() string {
 // （此时没有状态改动，Empty() 为 true）；引擎在 Apply 之外加载这些子图后，用同一事件重新调用 Apply。
 //
 // error 只表示真正的错误，分两类（设计文档 5.5），两类都没有任何改动：
-//   - 拒绝：包装 engine.ErrConflict / engine.ErrInvalid，只由 Pause / Resume 产生，引擎原样返回给调用方（IsRejection）；
+//   - 拒绝：包装 engine.ErrConflict / engine.ErrInvalid，由控制事件产生，引擎原样返回给调用方（IsRejection）；
 //   - 内核缺陷：其余 error（如 Controller 返回非法形态），引擎改为保存 Fail 的结果。
 //
 // Apply applies one event to a task's state and returns the changes and commands.
@@ -130,6 +130,10 @@ func Apply(reg *node.Registry, task *engine.Task, runs []*engine.Run, ev Event, 
 		err = st.onActivityDone(ev)
 	case ChildDone:
 		err = st.onChildDone(ev)
+	case wake:
+		err = st.onWake(ev)
+	case WakeDue:
+		err = st.onWakeDue()
 	case Resume:
 		err = st.onResume(ev)
 	case Pause:
@@ -293,6 +297,10 @@ func (st *state) touchTask() { st.taskDirty = true }
 
 // save 标记 Run 已修改；首次修改时记录顺序。
 func (st *state) save(r *engine.Run) {
+	// 取消、分支落选和失败后不保留订阅或到期时间。
+	if graph.IsTerminal(r.Status) {
+		r.State, r.WaitReason, r.AvailableAt = nil, "", 0
+	}
 	if !st.seen[r.RunID] {
 		st.seen[r.RunID] = true
 		st.dirty = append(st.dirty, r.RunID)
@@ -344,7 +352,7 @@ func (st *state) finish() (Changes, []Command) {
 }
 
 // checkStalledJoin 检查是否所有活跃路径均已结束、仅剩停在 Merge(all) 等待未激活分支的 Run：
-// 若图中不再有任何 PENDING / RUNNING / WAITING(subgraph) / WAITING(debug) 的 Run，
+// 若图中所有活跃 Run 都只在等待汇合，
 // 说明其余入边永远不会到达，直接将该汇合节点置为 FAILED，防止 Task 永久僵死在 WAITING。
 func (st *state) checkStalledJoin() {
 	if st.c == nil || graph.IsTerminal(st.task.Status) {

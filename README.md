@@ -137,6 +137,7 @@ go test -race ./... && (cd test && go test -race ./...) && (cd ui && npm test)
 - [启动执行任务 (start-task)](docs/apis/start-task.md)
 - [任务实时推送 (watch-task)](docs/apis/watch-task.md)
 - [任务调试与恢复 (resume-task)](docs/apis/resume-task.md)
+- [外部等待与唤醒 (wake-task)](docs/apis/wake-task.md)：运行 `demo_wait_wake`，在控制台逐个唤醒分支，或按 `WaitKey` 发送回调。
 
 ---
 

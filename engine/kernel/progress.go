@@ -262,6 +262,10 @@ func (st *state) checkOutput(n graph.Node, out node.NodeOutput) (node.NodeOutput
 
 // applyOutput 按 NodeOutput 推进：Effect 类由 applyEffect 处理；无输出且有子任务时继续等待；其余写入输出后沿 Endpoint 继续。
 func (st *state) applyOutput(r *engine.Run, n graph.Node, out node.NodeOutput) error {
+	// 活动节点的等待记录由内核维护，必须在替换 State 前核对执行期间到达的信号。
+	if out.Effect != nil && strings.TrimSpace(out.Effect.Kind) == node.EffectWait {
+		return st.waitExternal(r, out.Effect)
+	}
 	r.State = append(json.RawMessage(nil), out.State...)
 	st.save(r)
 	if out.Effect != nil {

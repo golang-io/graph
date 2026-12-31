@@ -160,6 +160,7 @@ const (
 	SignalCancel SignalKind = "cancel" // 取消 Task：未结束的 Run 置为 CANCELED，子 Task 级联取消
 	SignalPause  SignalKind = "pause"  // 暂停：之后到达活动节点的 Run 进入 WAITING(debug)
 	SignalResume SignalKind = "resume" // 恢复：按 Resume 放行调试等待中的 Run
+	SignalWake   SignalKind = "wake"   // 外部条件变更：只重新调度匹配的活动节点
 )
 
 // Signal 是投递给 Task 的控制信号。
@@ -173,6 +174,11 @@ type Signal struct {
 	Kind   SignalKind     `json:"Kind"`
 	Reason string         `json:"Reason,omitempty"`
 	Resume *ResumeRequest `json:"Resume,omitempty"`
+	// wake：同一 Task 内按键匹配。可选的外部版本按键递增，0 表示普通通知。
+	WaitKey     string `json:"WaitKey,omitempty"`
+	WakeVersion int64  `json:"WakeVersion,omitempty"`
+	// 非空时只允许唤醒已经登记等待的指定类型节点，供受限的手动控制面使用。
+	WaitingKind string `json:"WaitingKind,omitempty"`
 }
 
 // TaskSnapshot 是 Task 的当前视图（Task + Run；调度只依赖这两张表）。图快照在 Task.Graph 中。
@@ -214,7 +220,7 @@ type Engine interface {
 
 	// Start 创建 Task 并开始执行，立即返回，不等待结束。
 	Start(ctx context.Context, req StartRequest) (Receipt, error)
-	// Signal 投递 Cancel / Pause / Resume；对已结束的 Task 返回当前状态，不报错。
+	// Signal 投递 Cancel / Pause / Resume / Wake；对已结束的 Task 返回当前状态，不报错。
 	Signal(ctx context.Context, taskID string, sig Signal) (Receipt, error)
 	// Snapshot 返回 Task 与全部 Run 的当前状态；Task 不存在或不属于本引擎时返回 ErrNotFound。
 	Snapshot(ctx context.Context, taskID string) (TaskSnapshot, error)

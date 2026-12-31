@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/golang-io/graph/engine"
+	"github.com/golang-io/graph/node"
+	"github.com/golang-io/graph/node/builtin"
 	"github.com/golang-io/graph/service"
 )
 
@@ -52,6 +54,7 @@ func Handler(rt *service.Runtime, prefix ...string) http.Handler {
 	mux.HandleFunc("GET "+p+"/tasks/{id}", h.snapshot)
 	mux.HandleFunc("GET "+p+"/tasks/{id}/watch", h.watch)
 	mux.HandleFunc("POST "+p+"/tasks/{id}/resume", h.resume)
+	mux.HandleFunc("POST "+p+"/tasks/{id}/wake", h.wake)
 	mux.HandleFunc("POST "+p+"/tasks/{id}/pause", h.pause)
 	mux.HandleFunc("POST "+p+"/tasks/{id}/cancel", h.cancel)
 	return mux
@@ -281,6 +284,34 @@ func (h *handler) resume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respond(w, http.StatusAccepted)(h.rt.Engines.Resume(r.Context(), id, req))
+}
+
+// wake 只允许唤醒内置手动等待节点。外部按键通知，控制台按访问精确唤醒。
+func (h *handler) wake(w http.ResponseWriter, r *http.Request) {
+	id, ok := h.requireID(w, r)
+	var req struct {
+		WaitKey string `json:"WaitKey"`
+		RunID   string `json:"RunID"`
+		Seq     int64  `json:"Seq"`
+	}
+	if !ok || !h.readJSON(w, r, &req, false) {
+		return
+	}
+	switch {
+	case req.WaitKey != "" && req.RunID == "" && req.Seq == 0:
+		if err := (builtin.ManualWaitInput{WaitKey: req.WaitKey}).Validate(); err != nil {
+			fail(w, fmt.Errorf("%w: %v", engine.ErrInvalid, err))
+			return
+		}
+	case req.WaitKey == "" && strings.TrimSpace(req.RunID) != "" && req.Seq > 0:
+		req.WaitKey = builtin.ManualWaitKey(node.RunKey{RunID: req.RunID, Seq: req.Seq})
+	default:
+		fail(w, fmt.Errorf("%w: supply either WaitKey or RunID and positive Seq", engine.ErrInvalid))
+		return
+	}
+	respond(w, http.StatusAccepted)(h.rt.Engines.Signal(r.Context(), id, engine.Signal{
+		Kind: engine.SignalWake, WaitingKind: builtin.ManualWait, WaitKey: req.WaitKey,
+	}))
 }
 
 func (h *handler) pause(w http.ResponseWriter, r *http.Request) {

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/golang-io/graph"
 )
@@ -59,6 +61,11 @@ type NodeInput struct {
 	Params any    `json:"-"`
 	Key    RunKey `json:"Key"`
 
+	// WakeVersions 仅包含本次节点访问已消费的键，值为最大外部版本（普通通知为 0）。
+	// 使用 _, ok := in.WakeVersions[key] 判断是否收到通知，首次执行为空。
+	// 仅当等待条件就是信号本身时可以直接使用；授权等业务条件仍须独立复查。
+	WakeVersions map[string]int64 `json:"WakeVersions,omitempty"`
+
 	// Lookup 按引用读取本次运行中已产生的值：From 为 $input 时读运行输入，否则读 Run.Outputs[From][Field]。
 	// 只应查询节点通过 ReferenceDeclarer 声明过的引用（定义期已校验来源与可达性），例如 Merge 的 First。
 	// 内核调用 Execute 时总会提供；直接调用 Execute 的测试可以不填。
@@ -79,9 +86,9 @@ type ControlInput struct {
 }
 
 // Effect.Kind 取值：内核原语种类；节点通过 Effect 请求，不能直接操作 Run。
-// 节点不能让 Run 停下等待外部事件；Run 只会因汇合、子任务或调试暂停而等待，均由内核决定。
-// Nodes cannot park a Run on external events; only joins, child tasks and debug pauses park Runs.
+// 活动节点可以请求等待外部条件；内联节点仍只能在内核内同步推进或等待子任务。
 const (
+	EffectWait   = "wait"   // 等待任一外部事件，再次调用当前活动节点
 	EffectSpawn  = "spawn"  // 启动一个或多个子图 Task
 	EffectFinish = "finish" // 结束当前 Run（成功）
 	EffectFail   = "fail"   // 节点失败（可走错误出口）
@@ -91,6 +98,10 @@ const (
 // Effect is one kernel primitive; Kind selects which fields apply.
 type Effect struct {
 	Kind string `json:"Kind"`
+
+	// wait：任一键变化或到达截止时间都只触发复查，不直接选择出口。
+	WaitKeys   []string `json:"WaitKeys,omitempty"`
+	DeadlineMS int64    `json:"DeadlineMS,omitempty"` // Unix 毫秒，0 表示不限时
 
 	// spawn：至少一个；每个子任务结束时内核以 EventChildDone（Slot 相同）再次调用本节点
 	Spawns []Spawn `json:"Spawns,omitempty"`
@@ -159,6 +170,29 @@ func Wait(state json.RawMessage) NodeOutput {
 	return NodeOutput{State: state}
 }
 
+// WaitFor 等待本 Task 内任一键变化。执行器每次进入都应读取已提交的外部状态，
+// 包括首次调用；唤醒沿用 RunID、Seq 和 Attempt，不代表条件已经满足。
+func WaitFor(keys ...string) NodeOutput {
+	return NodeOutput{Effect: &Effect{Kind: EffectWait, WaitKeys: keys}}
+}
+
+// WaitUntil 指定绝对截止时间，向上取整到毫秒，避免提前复查。
+// 到期后节点应选择出口或指定新的期限，不能重复登记已经触发的截止时间。
+func WaitUntil(deadline time.Time, keys ...string) NodeOutput {
+	out := WaitFor(keys...)
+	out.Effect.DeadlineMS = deadline.Add(time.Millisecond - 1).UnixMilli()
+	if out.Effect.DeadlineMS == 0 {
+		// 0 保留给 WaitFor，显式指定 Unix 零点不能被误解为无限期等待。
+		out.Effect.DeadlineMS = -1
+	}
+	return out
+}
+
+// ValidWaitKey 要求可无损持久化的非空精确键；不悄悄裁剪外部标识。
+func ValidWaitKey(key string) bool {
+	return key != "" && strings.TrimSpace(key) == key && utf8.ValidString(key)
+}
+
 // ValidateShape 只校验互斥形态，不校验业务规则（输出名、端点是否声明由 OutputRule.Check 负责）。
 func (o NodeOutput) ValidateShape() error {
 	if o.Effect == nil {
@@ -171,7 +205,21 @@ func (o NodeOutput) ValidateShape() error {
 }
 
 func validateEffect(eff *Effect) error {
+	if strings.TrimSpace(eff.Kind) != EffectWait && (len(eff.WaitKeys) != 0 || eff.DeadlineMS != 0) {
+		return fmt.Errorf("WaitKeys and DeadlineMS require wait")
+	}
 	switch strings.TrimSpace(eff.Kind) {
+	case EffectWait:
+		if len(eff.WaitKeys) == 0 || eff.DeadlineMS < 0 || len(eff.Spawns) != 0 || len(eff.Output) != 0 || eff.Message != "" {
+			return fmt.Errorf("wait requires only WaitKeys and an optional DeadlineMS")
+		}
+		seen := make(map[string]bool, len(eff.WaitKeys))
+		for _, key := range eff.WaitKeys {
+			if !ValidWaitKey(key) || seen[key] {
+				return fmt.Errorf("invalid or duplicate wait key %q", key)
+			}
+			seen[key] = true
+		}
 	case EffectSpawn:
 		if len(eff.Spawns) == 0 {
 			return fmt.Errorf("spawn requires at least one Spawns entry")
@@ -194,10 +242,11 @@ func validateEffect(eff *Effect) error {
 }
 
 // Leaves 报告返回值是否会让 Run 离开当前节点（或结束）：
-// Spawn 与空 Set/Endpoint 的等待结果仍停在本节点；其余均计为离开。
+// Spawn、外部等待与空 Set/Endpoint 的等待结果仍停在本节点。
 func (o NodeOutput) Leaves() bool {
 	if o.Effect != nil {
-		return strings.TrimSpace(o.Effect.Kind) != EffectSpawn
+		kind := strings.TrimSpace(o.Effect.Kind)
+		return kind != EffectSpawn && kind != EffectWait
 	}
 	return o.Endpoint != "" || len(o.Set) > 0
 }

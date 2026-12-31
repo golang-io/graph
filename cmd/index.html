@@ -67,12 +67,30 @@ async function poll(taskID) {
   const res = await fetch(`/api/tasks/${encodeURIComponent(taskID)}`);
   if (!res.ok) { $("error").textContent = await failText(res); return; }
   const snap = await res.json();
+  if (taskID !== $("runId").textContent) return;
   $("status").textContent = snap.Task.Status;
   $("error").textContent = snap.Task.Error || "";
   $("output").textContent = snap.Task.Output ? JSON.stringify(snap.Task.Output, null, 2) : "";
-  $("steps").innerHTML = (snap.Trace || []).map((s, i) =>
-    `<tr><td>${i + 1}</td><td>${esc(s.NodeID)}</td><td>${esc(s.NodeType)}</td><td>${esc(s.Status)}</td><td class="err">${esc(s.Error)}</td></tr>`
-  ).join("");
+  // 没有构建完整工作台时，简易页也按快照中的本次访问唤醒，不广播到其他分支。
+  const kinds = new Map(snap.Task.Graph.Nodes.map(n => [n.ID, n.Kind]));
+  $("steps").replaceChildren();
+  for (const [i, run] of (snap.Runs || []).entries()) {
+    const kind = kinds.get(run.NodeID);
+    const row = $("steps").insertRow();
+    for (const value of [i + 1, run.NodeID, kind, run.Status, run.Error]) row.insertCell().textContent = value ?? "";
+    if (kind !== "manual_wait" || run.Status !== "WAITING" || run.WaitReason !== "external") continue;
+    const btn = document.createElement("button");
+    btn.textContent = "唤醒";
+    btn.onclick = async () => {
+      btn.disabled = true;
+      const response = await fetch(`/api/tasks/${encodeURIComponent(taskID)}/wake`, {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({RunID: run.RunID, Seq: run.Seq}),
+      });
+      if (!response.ok) $("error").textContent = await failText(response);
+    };
+    row.cells[3].append(" ", btn);
+  }
   if (!terminal.has(snap.Task.Status)) setTimeout(() => poll(taskID), 500);
 }
 

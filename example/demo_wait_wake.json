@@ -1,0 +1,50 @@
+{
+  "GraphID": "demo_wait_wake",
+  "Kind": "graph",
+  "Name": "Demo · 等待与唤醒",
+  "Description": "运行后分别唤醒两个分支，顺序不限。也可向任务的 /wake 接口依次发送 WaitKey 为 ready:A、ready:B 的请求。两路都唤醒后输出结果。",
+  "Graph": {
+    "Nodes": [
+      { "ID": "start", "Name": "开始", "Kind": "__INNER__.start" },
+      { "ID": "waitA", "Name": "等待 A 就绪", "Kind": "manual_wait", "Inputs": { "WaitKey": { "Value": "ready:A" } } },
+      { "ID": "waitB", "Name": "等待 B 就绪", "Kind": "manual_wait", "Inputs": { "WaitKey": { "Value": "ready:B" } } },
+      { "ID": "merge", "Name": "等待两路汇合", "Kind": "__INNER__.merge", "Inputs": { "Mode": { "Value": "all" } } },
+      {
+        "ID": "verify", "Name": "生成唤醒结果", "Kind": "template",
+        "Inputs": {
+          "A": { "From": "waitA", "Field": "State" },
+          "B": { "From": "waitB", "Field": "State" },
+          "Outputs": { "Value": [{ "Key": "Result", "Value": "A {{A}}，B {{B}}，后续节点已执行" }] }
+        }
+      },
+      { "ID": "end", "Name": "结束", "Kind": "__INNER__.end", "Inputs": { "Result": { "From": "verify", "Field": "Result" } } }
+    ],
+    "Edges": [
+      { "ID": "startA", "From": "start.Out", "To": "waitA.In" },
+      { "ID": "startB", "From": "start.Out", "To": "waitB.In" },
+      { "ID": "mergeA", "From": "waitA.Out", "To": "merge.In" },
+      { "ID": "mergeB", "From": "waitB.Out", "To": "merge.In" },
+      { "ID": "verifyResult", "From": "merge.Out", "To": "verify.In" },
+      { "ID": "finish", "From": "verify.Out", "To": "end.In" }
+    ]
+  },
+  "UI": {
+    "ExecutionMode": "parallel",
+    "Positions": {
+      "start": { "X": 40, "Y": 200 },
+      "waitA": { "X": 300, "Y": 80 },
+      "waitB": { "X": 300, "Y": 320 },
+      "merge": { "X": 600, "Y": 200 },
+      "verify": { "X": 900, "Y": 200 },
+      "end": { "X": 1200, "Y": 200 }
+    },
+    "EndpointSides": {
+      "start": { "Out": "right" },
+      "waitA": { "In": "left", "Out": "right" },
+      "waitB": { "In": "left", "Out": "right" },
+      "merge": { "In": "left", "Out": "right" },
+      "verify": { "In": "left", "Out": "right" },
+      "end": { "In": "left" }
+    }
+  }
+}

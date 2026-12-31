@@ -26,9 +26,10 @@ type Activity struct {
 	Key     node.RunKey
 	Timeout time.Duration // Policy.NodeTimeoutMS；0 表示不限
 
-	exec    node.Executor
-	failure error // 输入来源缺失（正常不会出现：进入节点时已检查，等待执行期间 Outputs 不变）
-	lookup  func(graph.InputRef) (any, bool)
+	exec         node.Executor
+	wakeVersions map[string]int64 // 本次访问已消费的事件，不包含尚未匹配的提前信号
+	failure      error            // 输入来源缺失（正常不会出现：进入节点时已检查，等待执行期间 Outputs 不变）
+	lookup       func(graph.InputRef) (any, bool)
 }
 
 // NewActivity 为 Run 准备活动节点调用：按节点 Inputs 从 Run.Outputs 与 Task.Input 取输入、按输入名合入调试注入的值、
@@ -54,6 +55,12 @@ func NewActivity(reg *node.Registry, task *engine.Task, r *engine.Run) (*Activit
 	vars, missing := projectNodeInputs(reg, n, task.Input, r.Outputs, inj)
 	params := resolveNodeParams(reg, n, vars, inj)
 	a := &Activity{Node: n, Vars: vars, Params: params, Key: key, exec: exec, failure: missing, lookup: lookup(task.Input, r.Outputs)}
+	// 从 Run 的持久化记录构造独立副本，重启后无需依赖内存中的回调标记。
+	var wait externalWait
+	if err := wait.load(r); err != nil {
+		return nil, fmt.Errorf("kernel: run %s: decode wait state: %w", r.RunID, err)
+	}
+	a.wakeVersions = wait.Seen
 	if task.Policy.NodeTimeoutMS > 0 {
 		a.Timeout = time.Duration(task.Policy.NodeTimeoutMS) * time.Millisecond
 	}
@@ -77,11 +84,12 @@ func (a *Activity) Run(ctx context.Context) (out node.NodeOutput, err error) {
 		defer cancel()
 	}
 	out, err = a.exec.Execute(ctx, node.NodeInput{
-		NodeID: a.Node.ID,
-		Vars:   a.Vars,
-		Params: a.Params,
-		Key:    a.Key,
-		Lookup: a.lookup,
+		NodeID:       a.Node.ID,
+		Vars:         a.Vars,
+		Params:       a.Params,
+		Key:          a.Key,
+		WakeVersions: a.wakeVersions,
+		Lookup:       a.lookup,
 	})
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return node.NodeOutput{}, ctxErr

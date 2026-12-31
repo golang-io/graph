@@ -77,6 +77,19 @@ func (rt *Runtime) Start(ctx context.Context, req engine.StartRequest) (engine.R
 	return rt.Engines.Start(ctx, kind, req)
 }
 
+// Wake 在外部状态提交后通知指定 Task 内订阅 key 的所有分支复查条件。
+// 普通通知无需版本；有序事件源可提供一个正整数版本，同一变更重投时复用该版本。
+func (rt *Runtime) Wake(ctx context.Context, taskID, key string, version ...int64) (engine.Receipt, error) {
+	sig := engine.Signal{Kind: engine.SignalWake, WaitKey: key}
+	if len(version) > 0 {
+		if len(version) != 1 || version[0] <= 0 {
+			return engine.Receipt{}, fmt.Errorf("%w: expected one positive wake version", engine.ErrInvalid)
+		}
+		sig.WakeVersion = version[0]
+	}
+	return rt.Engines.Signal(ctx, taskID, sig)
+}
+
 // sameGraph 报告两张执行图是否相同（含 GraphID / GraphVersion；节点、边顺序不同也算相同），
 // 两边都由 graph.HashDefinition 实时计算。任一侧无法规范化时视为不同。
 func sameGraph(a, b graph.Graph) bool {

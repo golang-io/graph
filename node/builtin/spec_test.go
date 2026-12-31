@@ -39,7 +39,7 @@ func TestDefaultInputsGolden(t *testing.T) {
 }
 
 // TestInlineKinds 锁定内置节点的内联 / 活动划分（设计文档 4.4）：
-// map、subgraph 因实现 Controller 自动内联；template 显式声明 Inline；reduce、code、http、llm 为活动节点。
+// map、subgraph 因实现 Controller 自动内联；手动等待必须作为活动节点由引擎重新调度。
 func TestInlineKinds(t *testing.T) {
 	reg, err := node.NewRegistry(append(Nodes(), HTTPNode{}, LLMNode{})...)
 	if err != nil {
@@ -48,7 +48,13 @@ func TestInlineKinds(t *testing.T) {
 	want := map[string]bool{
 		Start: true, End: true, Switch: true, Merge: true, Parallel: true, StopError: true,
 		Template: true, Map: true, SubGraph: true,
-		Reduce: false, Code: false, HTTP: false, LLM: false,
+		Reduce: false, Code: false, ManualWait: false, HTTP: false, LLM: false,
+	}
+	// 同时检查缺失的节点，避免只遍历实际注册表时漏掉未注册的内置节点。
+	for id := range want {
+		if _, ok := reg.Get(id); !ok {
+			t.Errorf("%s: missing from registry", id)
+		}
 	}
 	for _, spec := range reg.List() {
 		inline, ok := want[spec.ID]

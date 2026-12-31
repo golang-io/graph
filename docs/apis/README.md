@@ -52,7 +52,7 @@
 
 `Status` 取值（Task、Run 共用）：`PENDING`、`RUNNING`、`WAITING`、`SUCCEEDED`、`FAILED`、`CANCELED`、`SKIPPED`。终态为 `SUCCEEDED`、`FAILED`、`CANCELED`、`SKIPPED`。
 
-Task 的 `WAITING` 表示当前没有 `PENDING` / `RUNNING` 的 Run，且有 Run 停在等待上（子图、调试）；它用于展示，Task 仍未结束，等待结束后 Task 回到 `RUNNING`。节点不能自行挂起 Run 等待外部事件，所有等待都由引擎产生。
+Task 的 `WAITING` 表示当前没有 `PENDING` / `RUNNING` 的 Run，且有 Run 停在等待上。并行执行时，部分分支等待外部事件而其他分支仍在运行，Task 仍为 `RUNNING`，请逐项检查 `Runs`。
 
 Run 的 `WaitReason`（只在 `WAITING` 时有值）：
 
@@ -61,6 +61,7 @@ Run 的 `WaitReason`（只在 `WAITING` 时有值）：
 | `join` | fork 后等待子 Run 汇合（父 Run 上） | 子 Run 到达汇合节点 |
 | `subgraph` | 子图节点或 map 节点等待自己启动的子 Task 结束；全部子 Task 结束前 Run 不离开该节点（map 某一轮失败后等已启动的轮次结束再失败） | 子 Task 结束 |
 | `debug` | 暂停、单步或断点，在进入节点前停住 | [resume-task](resume-task.md) |
+| `external` | 活动节点返回 `node.WaitFor` 或 `node.WaitUntil`，挂起后不占用执行 worker | [wake-task](wake-task.md) 或到期复查 |
 
 ## 数据结构
 
@@ -131,9 +132,9 @@ Run 的 `WaitReason`（只在 `WAITING` 时有值）：
 | `RunID` / `TaskID` / `EngineKind` | string | 标识。 |
 | `NodeID` / `FromEdgeID` / `Seq` | | 当前节点、进入该节点经由的边、移动次数（每进入一个节点加 1）。 |
 | `Outputs` / `Output` | object | 节点输出：`{节点ID: {输出名: 值}}`，fork 时复制给子 Run，汇合时按节点 ID 合并；到达 end 时的输出。 |
-| `State` | object / JSON | 当前节点访问中控制节点返回的状态（如 map 的遍历进度）；Run 进入下一个节点时清空。 |
+| `State` | object / JSON | 当前节点访问的控制状态或外部等待记录；`external` 等待时 `State.Keys` 为已订阅的键。 |
 | `Arrivals` | object | 汇合进度（在等待汇合的 Merge Run 上）：已到达入边的 `Outputs`（键为入边 ID）。汇合方式由汇合节点的 `Mode` 决定。 |
-| `Status` / `WaitReason` / `AvailableAt` | | 调度状态；`AvailableAt` 为 Unix 毫秒，`PENDING` 时不早于该时刻执行。 |
+| `Status` / `WaitReason` / `AvailableAt` | | 调度状态；`AvailableAt` 为 Unix 毫秒，`PENDING` 时不早于该时刻执行，`external` 时表示复查截止时间（省略表示不限时）。 |
 | `Attempt` | int | 当前节点访问的第几次尝试（业务重试），从 1 开始；durable 租约回收不增加，同一节点第 4 次失联按执行失败处理时增加。 |
 | `Error` / `StartedAt` / `CreatedAt` | | 错误与时间。 |
 
@@ -166,5 +167,6 @@ Run 的 `WaitReason`（只在 `WAITING` 时有值）：
 | `GET /tasks/{id}` | [describe-task](describe-task.md) |
 | `GET /tasks/{id}/watch` | [watch-task](watch-task.md) |
 | `POST /tasks/{id}/resume` | [resume-task](resume-task.md) |
+| `POST /tasks/{id}/wake` | [wake-task](wake-task.md) |
 | `POST /tasks/{id}/pause` | [pause-task](pause-task.md) |
 | `POST /tasks/{id}/cancel` | [cancel-task](cancel-task.md) |

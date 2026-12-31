@@ -169,7 +169,7 @@ func (e *Engine) Start(ctx context.Context, req engine.StartRequest) (engine.Rec
 	return engine.TaskReceipt(b.head), nil
 }
 
-// Signal 在一个事务内投递取消、暂停或恢复，返回处理后的回执。
+// Signal 在一个事务内投递取消、暂停、恢复或外部唤醒，返回处理后的回执。
 // Task 已结束时返回当前状态的回执，不报错；控制事件不满足前提时返回 ErrConflict / ErrInvalid，Task 照常执行。
 // 取消后本进程内执行中的节点立即中断，其他进程的在下次续租时中断。
 func (e *Engine) Signal(ctx context.Context, taskID string, sig engine.Signal) (engine.Receipt, error) {
