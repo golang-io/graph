@@ -8,6 +8,8 @@ import (
 
 	"github.com/glebarez/sqlite"
 	"github.com/golang-io/graph/engine"
+	"github.com/golang-io/graph/engine/durable"
+	"github.com/golang-io/graph/service"
 	"gorm.io/gorm"
 )
 
@@ -22,7 +24,7 @@ func OpenPlain(path string) (*gorm.DB, error) {
 	return open(path, false)
 }
 
-// MustOpen 打开 Open 风格连接，并在 t.Cleanup 关闭底层 *sql.DB。
+// MustOpen 显式准备测试表，并在 t.Cleanup 关闭连接。验证空库行为时直接使用 OpenPlain。
 func MustOpen(t testing.TB, path string) *gorm.DB {
 	t.Helper()
 	db, err := Open(path)
@@ -30,6 +32,13 @@ func MustOpen(t testing.TB, path string) *gorm.DB {
 		t.Fatal(err)
 	}
 	cleanupDB(t, db)
+	// 仅在测试准备阶段建表。执行表由 durable 统一创建，包含两个引擎共用的列及调度索引。
+	if err := db.WithContext(t.Context()).AutoMigrate(&service.Definition{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := durable.Migrate(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
 	return db
 }
 

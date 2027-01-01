@@ -153,8 +153,8 @@ func LoadSnapshot(db *gorm.DB, taskID string) (TaskSnapshot, error) {
 		if err != nil {
 			return err
 		}
-		runs, err = LoadRuns(tx, taskID)
-		return err
+		// Snapshot 已统一按 RunID 排序。此处不要求数据库再排序，避免按主键扫描无关任务。
+		return tx.Where(map[string]any{"TaskID": taskID}).Find(&runs).Error
 	})
 	if err != nil {
 		return TaskSnapshot{}, err
@@ -162,10 +162,15 @@ func LoadSnapshot(db *gorm.DB, taskID string) (TaskSnapshot, error) {
 	return Snapshot(*t, runs), nil
 }
 
-// UpdateTask 按主键整行更新 Task 的语义字段，不改 TaskID、Graph（启动时写入后只读）与 CreatedAt。
-// 各引擎写回 Task 时共用，保证所有路径更新同一组语义列。
+// UpdateTask 只更新已创建 Task 的可变状态。图、输入、父子身份及起始时间随首次插入确定，
+// 后续写回不再序列化这些列。调用方可通过 Omit 排除本次事件不会改变的控制字段。
 func UpdateTask(tx *gorm.DB, t *Task) error {
-	return tx.Model(t).Select("*").Omit("TaskID", "Graph", "CreatedAt").Updates(t).Error
+	fields := []string{"Version", "Status", "Paused", "Policy"}
+	if graph.IsTerminal(t.Status) {
+		fields = append(fields, "Output", "Error", "FinishedAt")
+	}
+	// 显式 Select 使恢复时的 Paused=false、终态的空输出等零值同样能写入。
+	return tx.Model(t).Select(fields).Updates(t).Error
 }
 
 // SortRuns 按 RunID（UUID v7，时间有序）排序，快照使用同一顺序。

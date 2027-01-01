@@ -89,22 +89,35 @@ func (r *EngineRegistry) each(fn func(kind string, e engine.Engine) error) error
 	return result
 }
 
-// Close 等待进行中的 Start 结束后关闭所有引擎。
+// Close 先拒绝新请求、停止后台调度，再等待已接纳的调用结束。
+// 尚在路由的 Signal 仍可提交；即使等待超时也要调用各引擎的 Close 中断续租。
 func (r *EngineRegistry) Close(ctx context.Context) error {
 	r.mu.Lock()
-	if !r.closing {
+	first := !r.closing
+	if first {
 		r.closing = true
 		r.drained = make(chan struct{})
 		go func() { r.active.Wait(); close(r.drained) }()
 	}
 	done := r.drained
 	r.mu.Unlock()
+	if first && ctx.Err() == nil {
+		// 不能在注册表锁内调用引擎。可选方法只发停止信号，保留原有 Engine 接口；
+		// 关闭期限已过时直接交给 Close 处理，不额外启动正常交接。
+		for _, kind := range r.Kinds() {
+			eng, _ := r.Engine(kind)
+			if scheduler, ok := eng.(interface{ StopScheduling() }); ok {
+				scheduler.StopScheduling()
+			}
+		}
+	}
+	var err error
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		err = ctx.Err()
 	case <-done:
 	}
-	return r.each(func(_ string, e engine.Engine) error { return e.Close(ctx) })
+	return errors.Join(err, r.each(func(_ string, e engine.Engine) error { return e.Close(ctx) }))
 }
 
 // Start 在指定引擎上创建 Task。关闭中拒绝执行。

@@ -80,16 +80,14 @@ func Build(ctx context.Context, cfg engine.EngineConfig) (engine.Engine, error) 
 	return With(DefaultOptions())(ctx, cfg)
 }
 
-// With 返回使用指定 Options 的 engine.Builder：校验配置、建立执行表（若配置了 DB）后构造引擎。
+// With 返回使用指定 Options 的 engine.Builder，构造时不访问执行表。
 func With(opt Options) engine.Builder {
 	return func(ctx context.Context, cfg engine.EngineConfig) (engine.Engine, error) {
 		if err := cfg.Check(); err != nil {
 			return nil, err
 		}
-		if cfg.DB != nil {
-			if err := engine.MigrateExecution(ctx, cfg.DB); err != nil {
-				return nil, err
-			}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		return New(cfg, opt), nil
 	}

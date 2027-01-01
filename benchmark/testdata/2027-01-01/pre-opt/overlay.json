@@ -1,0 +1,5 @@
+{
+  "Replace": {
+    "example/zz_before_test.go": "../benchmark/testdata/2027-01-01/pre-opt/demo-probe.go.txt"
+  }
+}

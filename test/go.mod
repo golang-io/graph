@@ -4,12 +4,15 @@ go 1.27
 
 require (
 	github.com/glebarez/sqlite v1.11.0
+	github.com/go-sql-driver/mysql v1.9.3
 	github.com/golang-io/graph v0.0.0
 	github.com/google/jsonschema-go v0.4.4
+	gorm.io/driver/mysql v1.6.0
 	gorm.io/gorm v1.31.2
 )
 
 require (
+	filippo.io/edwards25519 v1.1.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/expr-lang/expr v1.18.2 // indirect
 	github.com/glebarez/go-sqlite v1.23.0 // indirect

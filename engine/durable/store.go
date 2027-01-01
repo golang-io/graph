@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/golang-io/graph"
@@ -33,12 +34,12 @@ import (
 // 置为 false。durable 在写回父 Task 前据此构造等待视图（Env.Awaiting），恢复扫描据此补发 ChildDone 与 Cancel。
 //
 // IdxTaskAwaited（Awaited, Status）服务于 durable 恢复扫描的两项查询：已结束且仍被等待的子 Task（补发 ChildDone）、
-// 未结束且不再被等待的子 Task（补发 Cancel）。构造等待视图按 ParentTaskID 查询，走 IdxTaskParent。
+// 未结束且不再被等待的子 Task（补发 Cancel）。IdxTaskParent 以 ParentTaskID、Awaited 定位仍在等待的子任务。
 //
 // DurableTask is the durable table row for tb_graph_task, embedding engine.Task with Awaited.
 type DurableTask struct {
 	engine.Task `gorm:"embedded"`
-	Awaited     bool `gorm:"column:Awaited"`
+	Awaited     bool `gorm:"column:Awaited;index:IdxTaskParent,priority:2"`
 }
 
 // TableName 固定表名。
@@ -97,9 +98,21 @@ type runIndex struct {
 
 func (runIndex) TableName() string { return "tb_graph_run" }
 
-// migrate 建立执行表及 durable 专属列与组合索引。
-func migrate(ctx context.Context, db *gorm.DB) error {
-	gdb := db.WithContext(ctx)
+// Migrate 显式建立或升级执行表、租约列及组合索引，仅供独立迁移程序和测试建库使用。
+// Build 和 With 不调用它，调用方负责在部署前串行执行。
+func Migrate(ctx context.Context, db *gorm.DB) error {
+	db = db.WithContext(ctx)
+	// 在支持事务型 DDL 的数据库中，表和索引一起提交或回滚。
+	switch db.Dialector.Name() {
+	case "sqlite", "postgres":
+		return db.Transaction(migrateTables)
+	default:
+		return migrateTables(db)
+	}
+}
+
+// migrateTables 在同一个迁移上下文内检查公共列、durable 策略列和跨模型索引。
+func migrateTables(gdb *gorm.DB) error {
 	if err := gdb.AutoMigrate(&DurableTask{}, &DurableRun{}); err != nil {
 		return fmt.Errorf("graph runtime: migrate durable tables: %w", err)
 	}
@@ -119,14 +132,7 @@ func migrate(ctx context.Context, db *gorm.DB) error {
 	return nil
 }
 
-// loadRuns 读取 Task 的所有 DurableRun 行，按 RunID 排序。
-func loadRuns(db *gorm.DB, taskID string) ([]DurableRun, error) {
-	var runs []DurableRun
-	err := db.Where(map[string]any{"TaskID": taskID}).Order(engine.Asc("RunID")).Find(&runs).Error
-	return runs, err
-}
-
-// errStale 表示写回时某个 Run 已被并发修改（被其他 worker 领取），需要重做事务。
+// errStale 表示写回依赖的领取、租约或结果已变化，需要重做事务。
 var errStale = errors.New("durable: run changed concurrently")
 
 // maxTxnAttempts 是一次写回在并发冲突（errStale、死锁、锁等待超时、SQLite busy）时的最多尝试次数。
@@ -137,14 +143,38 @@ const maxTxnAttempts = 9
 type act struct {
 	ev   kernel.Event
 	fail error
+	// 仅在恢复扫描将失联判为活动失败时设置；普通失败、取消和落选不受此条件限制。
+	lostRunID string
 }
 
-func (a act) none() bool { return a.ev == nil && a.fail == nil }
+// writeRequest 描述一次写回的来源。worker 带领取身份和不可变快照；
+// 控制与跨任务事件直接提供 ev，租约恢复则在锁内根据 Run 当前状态重新决定。
+type writeRequest struct {
+	snapshot *engine.Task
+	owner    *job
+	fail     error
+	ev       kernel.Event
+	expired  *expiredRun
+	cutoff   int64 // 本轮恢复扫描固定的租约截止时间（毫秒）
+}
 
-// decide 在事务内根据锁住的 Task 与它的全部 Run（RunID → DurableRun）决定动作。
-type decide func(t *engine.Task, runs map[string]*DurableRun) act
+// action 在读取全部 Run 后复核执行权。没有执行权的 worker 不能代为应用其他结果。
+func (w writeRequest) action(runs map[string]*DurableRun) act {
+	switch {
+	case w.expired != nil:
+		return w.expired.action(runs[w.expired.RunID], w.cutoff)
+	case w.owner == nil:
+		return act{ev: w.ev}
+	case !w.owner.owns(runs[w.owner.RunID]):
+		return act{}
+	case w.fail != nil:
+		return act{fail: w.fail}
+	default:
+		return savedResults(w.owner, runs)
+	}
+}
 
-// batch 汇总一个事务写入的内容，提交后用于通知、中断本地执行、唤醒 worker 与跨 Task 投递。
+// batch 汇总一个事务写入的内容，提交后用于通知、中断本地执行、唤醒调度器与跨 Task 投递。
 type batch struct {
 	head  *engine.Task     // 事务目标 Task 写回后的状态（无改动时为读取时的状态），用于回执
 	tasks []string         // 写入过的 TaskID（含同一事务内发起的子 Task）
@@ -188,230 +218,262 @@ func (e *Engine) txn(ctx context.Context, fn func(tx *gorm.DB, b *batch) error) 
 	}
 }
 
-// event 对已存在的 Task 执行一次写回：锁 Task 行、读取全部 Run，由 d 决定动作后 Apply 并写回。
+// event 对已存在的 Task 执行一次写回，每次事务重试都重新校验令牌与结果。
 // Task 不存在或不属于本引擎时返回 ErrNotFound；Apply 的拒绝类错误原样返回且不写入任何改动。
-func (e *Engine) event(ctx context.Context, taskID string, d decide) (*batch, error) {
+func (e *Engine) event(ctx context.Context, taskID string, req writeRequest) (*batch, error) {
 	return e.txn(ctx, func(tx *gorm.DB, b *batch) error {
-		t, err := lockTask(tx, taskID)
+		t, err := readTask(engine.Locking(tx), taskID, req.snapshot)
 		if err != nil {
 			return err
 		}
 		b.head = t
-		rows, err := loadRuns(tx, taskID)
-		if err != nil {
-			return err
-		}
-		byID := make(map[string]*DurableRun, len(rows))
-		for i := range rows {
-			byID[rows[i].RunID] = &rows[i]
-		}
-		a := d(t, byID)
-		if a.none() {
+		if graph.IsTerminal(t.Status) {
 			return nil
 		}
-		_, err = e.applyIn(tx, t, rows, a, false, b)
-		return err
+		// 有其他写回时，本次结果可能已被同批提交。先按主键确认，避免每个
+		// 排队的 worker 再读取整组 Run。独立任务和无竞争的接力不增加查询。
+		if owner := req.owner; owner != nil && req.snapshot != nil && req.snapshot.Version != t.Version {
+			var n int64
+			if err := tx.Model(&DurableRun{}).Where(map[string]any{
+				"RunID": owner.RunID, "Status": graph.RUNNING, "LeaseToken": owner.LeaseToken,
+			}).Count(&n).Error; err != nil || n == 0 {
+				return err
+			}
+		}
+		// 内核自行决定遍历顺序，避免 MySQL 为满足 RunID 排序而扫描主键。
+		var rows []DurableRun
+		if err := tx.Where(map[string]any{"TaskID": taskID}).Find(&rows).Error; err != nil {
+			return err
+		}
+		// 决策和条件写回复用同一份旧行索引，避免再次复制所有 DurableRun。
+		byID := make(map[string]*DurableRun, len(rows))
+		runs := make([]*engine.Run, len(rows))
+		for i := range rows {
+			byID[rows[i].RunID] = &rows[i]
+			runs[i] = &rows[i].Run
+		}
+		a := req.action(byID)
+		if a.ev == nil && a.fail == nil {
+			return nil
+		}
+		return e.applyIn(tx, t, runs, byID, a, b)
 	})
 }
 
-// loadAwaiting 查询 taskID 下仍被等待的子 Task，构造传给 Apply 的等待视图（RunID → Slot → TaskID）。
-// 父 Run 仍在等待的子 Task 就是 ParentTaskID = taskID 且 Awaited 为 true 的 Task。
-// 只有 WAITING(subgraph) 的 Run 才等待子 Task；没有这样的 Run 时不查询，查询走 IdxTaskParent。
-// 子 Task 指向的 Run 不处于 WAITING(subgraph) 时不计入（离开等待的写回已在同一事务内清除标记，正常情况下不出现）。
-//
-// loadAwaiting builds the awaiting view Apply reads from children still marked Awaited.
+// loadAwaiting 只为等待子任务的 Run 构造 RunID → Slot → TaskID。
+// 先登记有效父 Run，既可跳过无子任务的查询，也不会把已解除的等待关系重新交给内核。
 func loadAwaiting(db *gorm.DB, taskID string, runs []*engine.Run) (map[string]map[string]string, error) {
-	waiting := make(map[string]bool)
+	var waiting map[string]map[string]string
 	for _, r := range runs {
-		if r != nil && r.Status == graph.WAITING && r.WaitReason == engine.WaitSubgraph {
-			waiting[r.RunID] = true
+		if r.Status != graph.WAITING || r.WaitReason != engine.WaitSubgraph {
+			continue
 		}
+		if waiting == nil {
+			waiting = make(map[string]map[string]string)
+		}
+		waiting[r.RunID] = make(map[string]string)
 	}
-	if len(waiting) == 0 {
+	if waiting == nil {
 		return nil, nil
 	}
-	var children []DurableTask
-	if err := db.Select("TaskID", "ParentRunID", "Slot").
+	// Map 可能同时等待大量子任务，只给查询结果分配这三列的空间。
+	var children []struct {
+		TaskID      string `gorm:"column:TaskID"`
+		ParentRunID string `gorm:"column:ParentRunID"`
+		Slot        string `gorm:"column:Slot"`
+	}
+	if err := db.Model(&DurableTask{}).Select("TaskID", "ParentRunID", "Slot").
 		Where(map[string]any{"ParentTaskID": taskID, "Awaited": true}).Find(&children).Error; err != nil {
 		return nil, err
 	}
-	out := make(map[string]map[string]string, len(children))
 	for _, c := range children {
-		if !waiting[c.ParentRunID] {
-			continue
+		if slots := waiting[c.ParentRunID]; slots != nil {
+			slots[c.Slot] = c.TaskID
 		}
-		m := out[c.ParentRunID]
-		if m == nil {
-			m = make(map[string]string)
-			out[c.ParentRunID] = m
-		}
-		m[c.Slot] = c.TaskID
 	}
-	return out, nil
+	return waiting, nil
 }
 
-// lockTask 加行锁读取 Task；SQLite 由单写事务（_txlock=immediate）保证串行。
-func lockTask(tx *gorm.DB, taskID string) (*engine.Task, error) {
-	var t engine.Task
-	err := engine.Locking(tx).Where(map[string]any{"TaskID": taskID}).Take(&t).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, engine.NotFoundTask(taskID)
+// readTask 只复用创建时固定的图和输入；同一图的不同 Task（包括 Map 子任务）不能共享。
+// 每次用新的 Task 接收查询结果，避免 Pause、Resume、取消和其他分支更新被旧值覆盖。
+// 是否加行锁由调用方决定：活动准备时普通读，event 写回时锁定读取。
+func readTask(db *gorm.DB, taskID string, snapshot *engine.Task) (*engine.Task, error) {
+	reuse := snapshot != nil && snapshot.TaskID == taskID
+	if reuse {
+		db = db.Omit("Graph", "Input")
 	}
+	t, err := engine.LoadTask(db, taskID, true)
 	if err != nil {
 		return nil, err
 	}
 	if t.EngineKind != engine.KindDurable {
 		return nil, engine.NotFoundTask(taskID)
 	}
-	return &t, nil
+	if reuse {
+		t.Graph, t.Input = snapshot.Graph, snapshot.Input
+	}
+	return t, nil
 }
 
-// applyIn 在事务内对 Task t 执行动作 a 并写回，返回写回后的 Task。
-// fresh 为 true 表示 t 尚未写入（Start 或 StartChild）：写回时插入 Task 行。
+// applyIn 在事务内推进 Task 并写回，回执和提交通知统一由 batch 保存。
+// old 为 nil 表示 t 尚未写入（Start 或 StartChild）；已存在的 Task 即使没有 Run 也传入非 nil 索引。
 // Apply 返回内核缺陷类错误时改为写入 kernel.Fail 的结果（设计文档 5.5），错误记入 b.fails、提交后上报；
 // 拒绝类错误原样返回；Changes.NeedGraphs 非空时返回 *kernel.NeedGraph，由 txn 回滚并在事务外加载子图后重做。
 // StartChild 在同一事务内递归处理；NotifyParent / CancelChild 记入 b.after，提交后投递。
-func (e *Engine) applyIn(tx *gorm.DB, t *engine.Task, prev []DurableRun, a act, fresh bool, b *batch) (*engine.Task, error) {
-	runs := make([]*engine.Run, len(prev))
-	for i := range prev {
-		runs[i] = &prev[i].Run
-	}
-	env := e.env()
-	env.Graphs = b.graphs
-	if !fresh {
-		// 等待视图与 Apply 同一事务内读取：新建的 Task 还没有子 Task，只查已存在的 Task。
-		// Fail 路径同样需要它（结束时放弃等待的子 Task 要清除标记）。
-		awaiting, err := loadAwaiting(tx, t.TaskID, runs)
-		if err != nil {
-			return nil, err
-		}
-		env.Awaiting = awaiting
+func (e *Engine) applyIn(tx *gorm.DB, t *engine.Task, runs []*engine.Run, old map[string]*DurableRun, a act, b *batch) error {
+	env := kernel.Env{Now: e.cfg.Now(), Graphs: b.graphs}
+	// Start 的 runs 为空，不会查库。失败时也需要等待视图才能取消所有在途子任务。
+	var err error
+	env.Awaiting, err = loadAwaiting(tx, t.TaskID, runs)
+	if err != nil {
+		return err
 	}
 	var ch kernel.Changes
 	var cmds []kernel.Command
+	if a.fail == nil {
+		ch, cmds, a.fail = kernel.Apply(e.cfg.Nodes, t, runs, a.ev, env)
+		// 附带的结果可能依赖未加载的子图或触发内核错误。退回首条独立处理，
+		// 避免它被其他分支阻塞或被错误判为失败；其余 Result 仍由原 worker 或恢复扫描处理。
+		if group, ok := a.ev.(kernel.ActivityBatch); ok && (a.fail != nil || len(ch.NeedGraphs) != 0) {
+			a.ev = group[0]
+			ch, cmds, a.fail = kernel.Apply(e.cfg.Nodes, t, runs, a.ev, env)
+		}
+		if a.fail != nil && kernel.IsRejection(a.fail) {
+			return a.fail
+		}
+		if len(ch.NeedGraphs) > 0 {
+			return &kernel.NeedGraph{GraphIDs: ch.NeedGraphs}
+		}
+	}
+	// 准备活动失败和内核缺陷统一结束 Task；拒绝与缺图已在上面返回，不产生变更。
 	if a.fail != nil {
 		b.fails = append(b.fails, fmt.Errorf("durable: task %s: %w", t.TaskID, a.fail))
 		ch, cmds = kernel.Fail(t, runs, a.fail, env)
-	} else {
-		var err error
-		ch, cmds, err = kernel.Apply(e.cfg.Nodes, t, runs, a.ev, env)
-		if err != nil {
-			if kernel.IsRejection(err) {
-				return nil, err
-			}
-			b.fails = append(b.fails, fmt.Errorf("durable: task %s: %w", t.TaskID, err))
-			ch, cmds = kernel.Fail(t, runs, err, env)
-		} else if len(ch.NeedGraphs) > 0 {
-			return nil, &kernel.NeedGraph{GraphIDs: ch.NeedGraphs}
-		}
 	}
-	after := t
-	if ch.Task != nil {
-		after = ch.Task
+	// 内核保证有改动就有 Task。重复或过期事件保留 event 中读取的回执。
+	if ch.Task == nil {
+		return nil
 	}
-	written, err := e.writeChanges(tx, prev, ch, after, fresh)
-	if err != nil {
-		return nil, err
+	if err := b.writeChanges(tx, old, ch, a); err != nil {
+		return err
 	}
-	if b.head == nil || b.head.TaskID == after.TaskID {
-		b.head = after
+	if b.head == nil || b.head.TaskID == t.TaskID {
+		b.head = ch.Task
 	}
-	if fresh || !ch.Empty() {
-		b.tasks = append(b.tasks, after.TaskID)
+	// 批量写回只提交一次，但每条有效结果仍有一个版本号和一次提交后通知。
+	for i := t.Version; i < ch.Task.Version; i++ {
+		b.tasks = append(b.tasks, t.TaskID)
 	}
-	b.runs = append(b.runs, written...)
 	for _, cmd := range cmds {
 		switch cmd := cmd.(type) {
 		case kernel.StartChild:
-			if _, err := e.applyIn(tx, cmd.Task, nil, act{ev: kernel.Started{}}, true, b); err != nil {
-				return nil, err
+			if err := e.applyIn(tx, cmd.Task, nil, nil, act{ev: kernel.Started{}}, b); err != nil {
+				return err
 			}
 		case kernel.NotifyParent, kernel.CancelChild:
 			b.after = append(b.after, cmd)
 		}
 	}
-	return after, nil
+	return nil
 }
 
-// writeChanges 写回一次 Apply 的改动。prev 是事务内读取的 DurableRun（未出现在其中的 Run 是新建的，直接插入）。
-// 已有 Run 的更新以读取时的 Status、LeaseToken 为条件：未命中说明它在读取后被领取，返回 errStale 重做事务。
-// 不再处于 RUNNING 的 Run 清空租约到期时刻与未应用的结果（已应用，或已离开那次执行）；
-// LeaseToken 只由领取修改，这里原样写回。
-// Changes.Released 的子 Task 在同一事务内置 Awaited=false：之后不再计入等待视图，
-// 恢复扫描也不再为它补发 ChildDone；重复清除无副作用。
-// fresh 时插入 DurableTask 行（含图快照；子 Task 的 Awaited 为 true），否则按主键更新语义列（不改图快照与 Awaited）。
-func (e *Engine) writeChanges(tx *gorm.DB, prev []DurableRun, ch kernel.Changes, t *engine.Task, fresh bool) ([]DurableRun, error) {
-	old := make(map[string]DurableRun, len(prev))
-	for _, r := range prev {
-		old[r.RunID] = r
+// insertRuns 在已有写回事务内分批插入连续的新分支。SQLite 按 999 个参数的保守限制选取
+// 32 行；MySQL 等方言最多 200 行，长字段由驱动分包。尊重应用为大载荷设置的更小批次。
+func insertRuns(tx *gorm.DB, rows []DurableRun) error {
+	if len(rows) == 1 {
+		return tx.Create(&rows[0]).Error
 	}
-	written := make([]DurableRun, 0, len(ch.Runs))
-	for _, r := range ch.Runs {
-		o, ok := old[r.RunID]
-		if !ok {
-			row := DurableRun{Run: *r}
-			if err := tx.Create(&row).Error; err != nil {
-				return nil, err
+	size := 200
+	if tx.Dialector.Name() == "sqlite" {
+		size = 32
+	}
+	if tx.CreateBatchSize > 0 {
+		size = min(size, tx.CreateBatchSize)
+	}
+	// 已由 txn 统一提交或回滚，分批不另建事务或保存点。
+	return tx.Session(&gorm.Session{SkipDefaultTransaction: true}).CreateInBatches(&rows, size).Error
+}
+
+// writeChanges 在事务的通知切片上直接构造新行，保留变更顺序。回滚时整个 batch 丢弃。
+func (b *batch) writeChanges(tx *gorm.DB, old map[string]*DurableRun, ch kernel.Changes, a act) error {
+	b.runs = slices.Grow(b.runs, len(ch.Runs))
+	for i := 0; i < len(ch.Runs); {
+		r := ch.Runs[i]
+		if prev := old[r.RunID]; prev != nil {
+			row := *prev
+			row.Run = *r
+			if err := updateRun(tx, prev, &row, r.RunID == a.lostRunID); err != nil {
+				return err
 			}
-			written = append(written, row)
+			b.runs = append(b.runs, row)
+			i++
 			continue
 		}
-		row := DurableRun{
-			Run:        *r,
-			LeaseUntil: o.LeaseUntil,
-			LeaseToken: o.LeaseToken,
-			LostCount:  o.LostCount,
-			Result:     o.Result,
+		// 只合并连续的新分支，保证接力选择不变。
+		start := len(b.runs)
+		for i < len(ch.Runs) && old[ch.Runs[i].RunID] == nil {
+			b.runs = append(b.runs, DurableRun{Run: *ch.Runs[i]})
+			i++
 		}
-		if row.Status != graph.RUNNING {
-			row.LeaseUntil, row.Result = 0, nil
+		if err := insertRuns(tx, b.runs[start:]); err != nil {
+			return err
 		}
-		// 失联次数只统计同一次执行：Run 进入新节点（Seq 变化）或业务重试（Attempt 变化）后清零。
-		if row.Seq != o.Seq || row.Attempt != o.Attempt {
-			row.LostCount = 0
-		}
-		update := tx.Model(&row).Where(map[string]any{"Status": o.Status, "LeaseToken": o.LeaseToken})
-		if row.Status == graph.RUNNING {
-			// 提前唤醒只更新执行中的事件记录；续租和保存活动结果不锁 Task，
-			// 不能用读取时的 LeaseUntil 或 Result 覆盖 worker 的并发写入。
-			update = update.Select("State")
-		} else {
-			update = update.Select("*").Omit("RunID", "CreatedAt")
-		}
-		res := update.Updates(&row)
-		if res.Error != nil {
-			return nil, res.Error
-		}
-		if res.RowsAffected == 0 {
-			// MySQL 对取值未变化的行返回 0；重读确认 Status 与 LeaseToken 是否真的变化。
-			// 重读必须加锁：MySQL 默认 REPEATABLE READ 下普通读返回事务快照，看不到并发领取已提交的修改，
-			// 会把「被并发领取」误判为「取值未变化」而丢失本次更新；加锁读取返回最新已提交版本。
-			var cur DurableRun
-			if err := engine.Locking(tx).Select("Status", "LeaseToken").Where(map[string]any{"RunID": r.RunID}).Take(&cur).Error; err != nil {
-				return nil, err
-			}
-			if cur.Status != o.Status || cur.LeaseToken != o.LeaseToken {
-				return nil, errStale
-			}
-		}
-		written = append(written, row)
 	}
 	if len(ch.Released) > 0 {
 		// 子 Task 行的锁在父 Task 行之后获取，与全局「先父后子」的加锁顺序一致。
 		if err := tx.Model(&DurableTask{}).Where(map[string]any{"TaskID": ch.Released}).
 			Update("Awaited", false).Error; err != nil {
-			return nil, err
+			return err
 		}
 	}
-	if fresh {
+	if old == nil {
 		// 子 Task 由父 Run 发起，插入时父 Run 正在等待它的结果。
-		row := DurableTask{Task: *t, Awaited: t.ParentRunID != ""}
-		return written, tx.Create(&row).Error
+		return tx.Create(&DurableTask{Task: *ch.Task, Awaited: ch.Task.ParentRunID != ""}).Error
 	}
-	if ch.Task == nil {
-		return written, nil
+	// 只有 Resume 能替换调试选项，Pause 仅修改暂停标记；普通推进不重复编码 Policy。
+	switch a.ev.(type) {
+	case kernel.Resume:
+	case kernel.Pause:
+		tx = tx.Omit("Policy")
+	default:
+		tx = tx.Omit("Policy", "Paused")
 	}
-	return written, engine.UpdateTask(tx, ch.Task)
+	return engine.UpdateTask(tx, ch.Task)
+}
+
+// updateRun 只更新仍由原租约持有的 Run。领取、续租和结果落盘均不锁 Task。
+func updateRun(tx *gorm.DB, prev, row *DurableRun, lost bool) error {
+	if row.Seq != prev.Seq || row.Attempt != prev.Attempt {
+		row.LostCount = 0 // 失联次数只属于当前节点的本次尝试。
+	}
+	update := tx.Model(row).Where(map[string]any{"Status": prev.Status, "LeaseToken": prev.LeaseToken})
+	if lost {
+		// 失联判定只在租约未续期且仍无结果时成立。
+		update = update.Where(map[string]any{"LeaseUntil": prev.LeaseUntil, "Result": nil})
+	}
+	if row.Status == graph.RUNNING {
+		// 提前唤醒仅修改事件记录，不能覆盖并发续租和新保存的结果。
+		update = update.Select("State")
+	} else {
+		row.LeaseUntil, row.Result = 0, nil
+		update = update.Select("*").Omit("RunID", "CreatedAt")
+	}
+	res := update.Updates(row)
+	if res.Error != nil || res.RowsAffected != 0 {
+		return res.Error
+	}
+	if lost {
+		return errStale // 失联一定会改变状态，零行只能是并发冲突。
+	}
+	// MySQL 同值更新也可能返回零行。加锁重读以绕过 REPEATABLE READ 的旧快照。
+	var cur DurableRun
+	if err := engine.Locking(tx).Select("Status", "LeaseToken").Where(map[string]any{"RunID": row.RunID}).Take(&cur).Error; err != nil {
+		return err
+	}
+	if cur.Status != prev.Status || cur.LeaseToken != prev.LeaseToken {
+		return errStale
+	}
+	return nil
 }
 
 // settle 在事务提交后处理：notify，然后投递跨 Task 动作。
@@ -420,36 +482,50 @@ func (e *Engine) settle(b *batch) {
 	e.deliver(b.after)
 }
 
-// notify 通知 Observer（事务内记下的错误与 Task 变化）、中断本进程内已不再 RUNNING 的执行（取消、any 汇合落选、租约回收），
-// 有新的 PENDING Run 时唤醒空闲 worker。中断按 (RunID, LeaseToken) 匹配：Run 在提交后被重新领取时令牌已变化，不受影响。
+// notify 用于不直接接力的提交。只要有一条已到期的 PENDING Run 就通知一次调度器。
 func (e *Engine) notify(b *batch) {
+	if first, _ := e.notifyLocal(b); first != nil {
+		e.kickDispatcher()
+	}
+}
+
+// notifyLocal 通知 Observer，并按 (RunID, LeaseToken) 中断本地失去执行权的节点。
+// 返回首条到期记录及是否还有其他到期记录，由调用方决定直接接力还是通知调度器。
+// 即使已经找到候选也要遍历全部变更，不能遗漏同批的取消和汇合落选。
+func (e *Engine) notifyLocal(b *batch) (first *DurableRun, more bool) {
 	for _, err := range b.fails {
 		e.cfg.Fail(err)
 	}
 	for _, id := range b.tasks {
 		e.cfg.Changed(id)
 	}
-	pending := false
-	for _, r := range b.runs {
+	now := e.cfg.Now().UnixMilli()
+	for i := range b.runs {
+		r := &b.runs[i]
 		if r.Status == graph.RUNNING {
 			continue
 		}
-		pending = pending || r.Status == graph.PENDING
+		// 未到期的重试保留给后续轮询，不能直接接力。
+		if r.Status == graph.PENDING && r.AvailableAt <= now {
+			if first == nil {
+				first = r
+			} else {
+				more = true
+			}
+		}
 		e.interruptLocal(r.RunID, r.LeaseToken)
 	}
-	if pending {
-		e.kickAll()
-	}
+	return first, more
 }
 
 // deliver 依次把 NotifyParent / CancelChild 投递到目标 Task，每个一个独立事务（设计文档 8.5）；
 // 投递产生的跨 Task 动作继续排队。两者都是幂等的：父 Run 只接收仍在等待列表中的子任务结果，已结束的 Task 忽略 Cancel。
 // 投递失败只上报 Observer，由恢复扫描根据状态补发。
-// 引擎关闭（stop 已取消）后不再投递剩余命令：每次投递是一个完整事务，级联投递在高延迟数据库上可能远超 Close 的等待时间；
+// 正常关闭时完成在途投递，避免父任务等待恢复扫描。关闭超时（life 已取消）后不再投递剩余命令；
 // 未投递的命令与进程在提交后退出的情况相同，由恢复扫描补发（设计文档 8.5）。
 func (e *Engine) deliver(cmds []kernel.Command) {
 	queue := append([]kernel.Command(nil), cmds...)
-	for len(queue) > 0 && e.stop.Err() == nil {
+	for len(queue) > 0 && e.life.Err() == nil {
 		cmd := queue[0]
 		queue = queue[1:]
 		if drop := e.drop.Load(); drop != nil && (*drop)(cmd) {
@@ -479,5 +555,6 @@ func (e *Engine) deliver(cmds []kernel.Command) {
 
 // post 在独立事务内把事件应用到目标 Task。
 func (e *Engine) post(taskID string, ev kernel.Event) (*batch, error) {
-	return e.event(context.Background(), taskID, func(*engine.Task, map[string]*DurableRun) act { return act{ev: ev} })
+	// 跨 Task 投递不沿用来源任务的快照。
+	return e.event(context.Background(), taskID, writeRequest{ev: ev})
 }

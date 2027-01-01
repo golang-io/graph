@@ -1,7 +1,8 @@
 // 用法：
 //
 //	cd cmd/web && npm install && npm run build   # 产出 cmd/web/dist
-//	go run ./cmd -addr :8080 -data ./.data -web ./cmd/web/dist
+//	go -C cmd run . -migrate -data ../.data  # 首次建库或升级时单独执行
+//	go -C cmd run . -addr :8080 -data ../.data -web web/dist
 package main
 
 import (
@@ -40,6 +41,7 @@ var web embed.FS
 func main() {
 	addr := flag.String("addr", ":8080", "监听地址")
 	data := flag.String("data", "./.data", "数据目录（demo 用本地 sqlite：graph.db，定义库与两个引擎共用）")
+	migrate := flag.Bool("migrate", false, "仅初始化或升级 Demo 的 SQLite 数据库，完成后退出")
 	dist := flag.String("web", "", "前端静态目录（web/dist）；为空则自动探测 web/dist，探测不到退回内置简易页")
 	cpuprofile := flag.String("cpuprofile", "", "CPU pprof 采样输出文件路径（为空则不写文件）")
 	memprofile := flag.String("memprofile", "", "内存 heap pprof 采样输出文件路径（退出前写入，为空则不写文件）")
@@ -95,6 +97,17 @@ func main() {
 		log.Fatal(err)
 	}
 	defer closeDB(db)
+
+	// 只有显式指定 -migrate 才建表。迁移完成即退出，不启动调度器或加载样例。
+	if *migrate {
+		if err := db.WithContext(ctx).AutoMigrate(&service.Definition{}); err != nil {
+			log.Fatal(err)
+		}
+		if err := durable.Migrate(ctx, db); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 
 	// 样例 demo_all_nodes 含 http 与 llm 节点：HTTP 节点默认不注册，这里显式注册；
 	// 本程序不接模型网关，llm 只注册空执行器以便写入定义。

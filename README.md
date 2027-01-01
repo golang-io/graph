@@ -29,18 +29,34 @@
 
 ## 🚀 快速启动 Demo
 
-启动前后端一体的本地 Demo：
+首次使用 SQLite Demo 时单独初始化数据库，然后启动服务：
 
 ```bash
+# 首次建库或确认升级时执行，完成后退出，不启动服务
+go -C cmd run . -migrate -data ../.data
+
 # 方式 1：使用 Makefile 组合构建并启动
 make -C cmd run
 
 # 方式 2：手动构建并启动
 cd cmd/web && npm install && npm run build
 cd ../..
-go run ./cmd -addr :8080 -data ./.data -web ./cmd/web/dist
+go -C cmd run . -addr :8080 -data ../.data -web web/dist
 ```
 访问 `http://localhost:8080` 即可进入图编辑与任务运行控制台。
+
+### 生产部署
+应用启动不校验表结构，也不执行 DDL。缺表或缺列时，实际读写或后台调度可能报错。
+MySQL 8+ 空库执行[完整建表脚本](engine/durable/mysql.sql)。
+已有库应在发布前核对字段和索引，按需升级，不要重复执行建表脚本。
+独立迁移程序可用 `db.WithContext(ctx).AutoMigrate(&service.Definition{})` 准备定义表，再调用 `durable.Migrate(ctx, db)` 准备执行表和调度索引。
+由发布流程保证同一数据库同一时间只有一个迁移任务；
+迁移失败直接返回错误，不会由应用实例重试。运行账号只需业务读写权限。
+
+需要跨实例接管时使用 `durable`，所有实例连接同一执行库并注册相同的节点。
+正常退出调用 `Runtime.Close`，先停止领取并交还尚未执行的 Run，等待已接纳请求和在途节点写回后再关闭连接池。
+异常退出后其他实例在租约过期后恢复。首轮恢复立即执行，后续扫描周期及满页等待会增加不足 10% 的随机延时；
+尚未保存结果的节点可能重跑，外部副作用应按 `RunID:Seq` 去重。`immediate` 的在途任务仅存于内存。
 
 ---
 
@@ -94,6 +110,11 @@ go test -race ./...
 # test 模块
 cd test && go test -race ./...
 ```
+
+Unix 多进程接管测试使用单独的 `GRAPH_TEST_MYSQL_RUNTIME_DSN`，指向已执行 [engine/durable/mysql.sql](engine/durable/mysql.sql)、库名以
+`_test` 结尾且执行表为空的专用库。账号只授予该库 `SELECT, INSERT, UPDATE, DELETE`。
+从仓库根目录执行 `go -C test test -race -count=1 -run '^TestMySQLProcessTakeover$' ./engine/durable`，
+测试会向自己的两个子进程分别发送 `SIGTERM`、`SIGKILL`，验证剩余实例接管并清理本次创建的任务。
 
 ### 4. 性能基准测试（Benchmark）
 

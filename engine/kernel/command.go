@@ -58,7 +58,8 @@ func (CancelChild) isCommand()     {}
 func (NotifyParent) isCommand()    {}
 
 // Changes 是一次 Apply 的状态改动，由引擎原样保存。
-// 只要有改动（Task、任一 Run 或等待关系），Task 就非 nil，且 Version 已在入参基础上加 1；
+// 只要有改动（Task、任一 Run 或等待关系），Task 就非 nil，Version 按生效事件数递增
+// （普通事件加 1，ActivityBatch 按实际应用的结果数累加）；
 // Task 为 nil 表示没有任何改动。
 //
 // Changes lists the modified Task and Runs; the engine persists them as-is.

@@ -70,11 +70,21 @@ func containsAny(err error, parts ...string) bool {
 }
 
 // MigrateExecution 建立两个引擎共用的执行表（tb_graph_task / tb_graph_run）。
-// 两个引擎的 Open 都调用它，重复调用无副作用。AutoMigrate 只增列与索引，不删已废弃的列。
+// 仅用于独立初始化公共列，调用方负责串行执行；部署 durable 时直接调用 durable.Migrate 即可。
 //
 // MigrateExecution creates the shared execution tables.
 func MigrateExecution(ctx context.Context, db *gorm.DB) error {
-	if err := db.WithContext(ctx).AutoMigrate(&Task{}, &Run{}); err != nil {
+	db = db.WithContext(ctx)
+	apply := func(tx *gorm.DB) error { return tx.AutoMigrate(&Task{}, &Run{}) }
+	// SQLite、PostgreSQL 支持事务内建表；MySQL 的 DDL 会隐式提交。
+	var err error
+	switch db.Dialector.Name() {
+	case "sqlite", "postgres":
+		err = db.Transaction(apply)
+	default:
+		err = apply(db)
+	}
+	if err != nil {
 		return fmt.Errorf("graph runtime: migrate execution tables: %w", err)
 	}
 	return nil

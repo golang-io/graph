@@ -151,6 +151,10 @@ func TestEngineCloseKeepsBorrowedDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sqlDB.Close()
+	// 此处刻意使用未调优的借用连接，单独准备测试表。
+	if err := durable.Migrate(ctx, db); err != nil {
+		t.Fatal(err)
+	}
 	reg, err := enginetest.Registry()
 	if err != nil {
 		t.Fatal(err)
@@ -1064,14 +1068,15 @@ func TestPreCanceledAndTimedOutStartDoNotWrite(t *testing.T) {
 	}
 }
 
-// 数据库持续故障时，多个 worker 的领取执行指数退避（期间不响应 kick），显著降低失败重试与错误上报频率；
+// 数据库持续故障时，调度器执行指数退避（期间不响应 kick），显著降低失败重试与错误上报频率；
 // 数据库恢复后自动重置退避并完成待执行任务（S10）。
 func TestClaimBackoffOnDBOutage(t *testing.T) {
 	r := newRig(t)
 	var failClaim atomic.Bool
 	var claimAttempts atomic.Int32
 	if err := r.db.Callback().Query().Before("gorm:query").Register("test:fail_claim_query", func(tx *gorm.DB) {
-		if failClaim.Load() && tx.Statement != nil && tx.Statement.Table == "tb_graph_run" {
+		// 仅注入候选查询故障，不干扰恢复扫描及查询快照。
+		if failClaim.Load() && isDiscovery(tx) {
 			claimAttempts.Add(1)
 			tx.AddError(errors.New("simulated claim db outage"))
 		}
@@ -1101,7 +1106,8 @@ func TestClaimBackoffOnDBOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 持续故障 160ms：无退避时 4 个 worker 按 5ms 轮询会产生约 128 次尝试；指数退避应将其抑制在个位数到十余次。
+	// 持续故障 160ms：单个调度器按 5ms 固定轮询会尝试约 32 次。
+	// 指数退避的最短间隔依次为 5、10、20、40、80、160ms，额外留出定时误差。
 	time.Sleep(160 * time.Millisecond)
 	failClaim.Store(false)
 
@@ -1111,8 +1117,8 @@ func TestClaimBackoffOnDBOutage(t *testing.T) {
 	}
 
 	attempts := int(claimAttempts.Load())
-	if attempts < 4 || attempts > 36 {
-		t.Fatalf("claim attempts during 160ms outage = %d, want in [4, 36] with exponential backoff", attempts)
+	if attempts < 2 || attempts > 7 {
+		t.Fatalf("claim attempts during 160ms outage = %d, want in [2, 7] with exponential backoff", attempts)
 	}
 	if !log.has("durable: claim:") {
 		t.Fatalf("expected observer to receive claim error, got %v", log.errs)

@@ -1,0 +1,197 @@
+[
+  {
+    "variant": "base",
+    "query": "waiting",
+    "sql": "SELECT TaskID,ParentRunID,Slot FROM tb_graph_task WHERE ParentTaskID='parent' AND Awaited=1",
+    "ms": [
+      81.2,
+      80.9,
+      80.6,
+      80.8,
+      80.1
+    ],
+    "plan": "-> Filter: (tb_graph_task.Awaited = 1)  (cost=4500 rows=19276) (actual time=0.107..80.1 rows=100 loops=1)\n    -> Index lookup on tb_graph_task using IdxTaskParent (ParentTaskID = 'parent')  (cost=4500 rows=38551) (actual time=0.107..79.1 rows=50000 loops=1)"
+  },
+  {
+    "variant": "base",
+    "query": "cancel",
+    "sql": "SELECT ParentTaskID,TaskID FROM tb_graph_task WHERE EngineKind='durable' AND Awaited=0 AND ParentRunID<>'' AND ParentTaskID>'' AND Status IN ('PENDING','RUNNING','WAITING') ORDER BY ParentTaskID,TaskID LIMIT 64",
+    "ms": [
+      0.0745,
+      0.073,
+      0.0723,
+      0.0711,
+      0.0807
+    ],
+    "plan": "-> Limit: 64 row(s)  (cost=19.2 rows=32) (actual time=0.08..0.0807 rows=10 loops=1)\n    -> Sort: tb_graph_task.ParentTaskID, tb_graph_task.TaskID, limit input to 64 row(s) per chunk  (cost=19.2 rows=32) (actual time=0.0799..0.0802 rows=10 loops=1)\n        -> Filter: ((tb_graph_task.EngineKind = 'durable') and (tb_graph_task.ParentRunID <> '') and (tb_graph_task.ParentTaskID > ''))  (cost=19.2 rows=32) (actual time=0.0169..0.0763 rows=10 loops=1)\n            -> Index range scan on tb_graph_task using IdxTaskAwaited over (Awaited = 0 AND Status = 'PENDING') OR (Awaited = 0 AND Status = 'RUNNING') OR (Awaited = 0 AND Status = 'WAITING'), with index condition: ((tb_graph_task.Awaited = 0) and (tb_graph_task.`Status` in ('PENDING','RUNNING','WAITING')))  (cost=19.2 rows=32) (actual time=0.0165..0.0734 rows=30 loops=1)"
+  },
+  {
+    "variant": "base",
+    "query": "child",
+    "sql": "SELECT TaskID,ParentTaskID,ParentRunID,Slot,Status,Output,Error FROM tb_graph_task WHERE EngineKind='durable' AND Awaited=1 AND Status IN ('SUCCEEDED','FAILED','CANCELED') AND FinishedAt<'2027-01-01' AND TaskID>'' ORDER BY TaskID LIMIT 64",
+    "ms": [
+      31.0,
+      30.8,
+      31.3,
+      31.2,
+      30.8
+    ],
+    "plan": "-> Limit: 64 row(s)  (cost=178 rows=64) (actual time=30.8..30.8 rows=0 loops=1)\n    -> Filter: ((tb_graph_task.Awaited = 1) and (tb_graph_task.EngineKind = 'durable') and (tb_graph_task.`Status` in ('SUCCEEDED','FAILED','CANCELED')) and (tb_graph_task.FinishedAt < TIMESTAMP'2027-01-01 00:00:00') and (tb_graph_task.TaskID > ''))  (cost=178 rows=193) (actual time=30.8..30.8 rows=0 loops=1)\n        -> Index range scan on tb_graph_task using PRIMARY over ('' < TaskID)  (cost=178 rows=38551) (actual time=0.01..25.9 rows=100000 loops=1)"
+  },
+  {
+    "variant": "base",
+    "query": "list",
+    "sql": "SELECT TaskID,StartedAt,GraphID,Status FROM tb_graph_task WHERE EngineKind='durable' AND ParentTaskID='' AND Status='RUNNING' ORDER BY StartedAt DESC,TaskID DESC LIMIT 50",
+    "ms": [
+      0.196,
+      0.191,
+      0.191,
+      0.19,
+      0.191
+    ],
+    "plan": "-> Limit: 50 row(s)  (cost=27.4 rows=50) (actual time=0.19..0.191 rows=20 loops=1)\n    -> Sort: tb_graph_task.StartedAt DESC, tb_graph_task.TaskID DESC, limit input to 50 row(s) per chunk  (cost=27.4 rows=100) (actual time=0.19..0.19 rows=20 loops=1)\n        -> Filter: (tb_graph_task.ParentTaskID = '')  (cost=27.4 rows=100) (actual time=0.155..0.186 rows=20 loops=1)\n            -> Index lookup on tb_graph_task using IdxTaskEngine (EngineKind = 'durable', Status = 'RUNNING')  (cost=27.4 rows=100) (actual time=0.0228..0.183 rows=100 loops=1)"
+  },
+  {
+    "variant": "base",
+    "query": "status",
+    "sql": "SELECT TaskID FROM tb_graph_task WHERE Status='RUNNING' LIMIT 50",
+    "ms": [
+      0.0119,
+      0.0107,
+      0.0106,
+      0.0106,
+      0.0107
+    ],
+    "plan": "-> Limit: 50 row(s)  (cost=13.5 rows=50) (actual time=0.0025..0.0107 rows=50 loops=1)\n    -> Covering index lookup on tb_graph_task using IdxTaskStatus (Status = 'RUNNING')  (cost=13.5 rows=100) (actual time=0.00246..0.00883 rows=50 loops=1)"
+  },
+  {
+    "variant": "base",
+    "query": "runid",
+    "sql": "SELECT RunID,TaskID,LeaseToken,LostCount,Result IS NOT NULL FROM tb_graph_run WHERE EngineKind='durable' AND Status='RUNNING' AND LeaseUntil<1500 AND RunID>'000000025000' ORDER BY RunID LIMIT 64",
+    "ms": [
+      0.19,
+      0.188,
+      0.186,
+      0.19,
+      0.199
+    ],
+    "plan": "-> Limit: 64 row(s)  (cost=1902 rows=64) (actual time=0.00608..0.199 rows=64 loops=1)\n    -> Filter: ((tb_graph_run.`Status` = 'RUNNING') and (tb_graph_run.EngineKind = 'durable') and (tb_graph_run.LeaseUntil < 1500) and (tb_graph_run.RunID > '000000025000'))  (cost=1902 rows=7672) (actual time=0.006..0.197 rows=64 loops=1)\n        -> Index range scan on tb_graph_run using PRIMARY over ('000000025000' < RunID)  (cost=1902 rows=49350) (actual time=0.00275..0.161 rows=635 loops=1)"
+  },
+  {
+    "variant": "base",
+    "query": "time",
+    "sql": "SELECT RunID,TaskID,LeaseToken,LostCount,Result IS NOT NULL FROM tb_graph_run WHERE EngineKind='durable' AND Status='RUNNING' AND LeaseUntil<1500 AND (LeaseUntil>1250 OR (LeaseUntil=1250 AND RunID>'000000025000')) ORDER BY LeaseUntil,RunID LIMIT 64",
+    "ms": [
+      0.139,
+      0.141,
+      0.135,
+      0.134,
+      0.135
+    ],
+    "plan": "-> Limit: 64 row(s)  (cost=3809 rows=64) (actual time=0.00538..0.135 rows=64 loops=1)\n    -> Index range scan on tb_graph_run using IdxRunLease over (EngineKind = 'durable' AND Status = 'RUNNING' AND LeaseUntil = 1250 AND '000000025000' < RunID) OR (EngineKind = 'durable' AND Status = 'RUNNING' AND 1250 < LeaseUntil < 1500), with index condition: ((tb_graph_run.`Status` = 'RUNNING') and (tb_graph_run.EngineKind = 'durable') and (tb_graph_run.LeaseUntil < 1500) and ((tb_graph_run.LeaseUntil > 1250) or ((tb_graph_run.LeaseUntil = 1250) and (tb_graph_run.RunID > '000000025000'))))  (cost=3809 rows=8463) (actual time=0.00529..0.133 rows=64 loops=1)"
+  },
+  {
+    "variant": "invisible",
+    "query": "status",
+    "sql": "SELECT TaskID FROM tb_graph_task WHERE Status='RUNNING' LIMIT 50",
+    "ms": [
+      8.57,
+      8.64,
+      8.61,
+      8.42,
+      8.25
+    ],
+    "plan": "-> Limit: 50 row(s)  (cost=8535 rows=50) (actual time=0.0222..8.25 rows=50 loops=1)\n    -> Filter: (tb_graph_task.`Status` = 'RUNNING')  (cost=8535 rows=77102) (actual time=0.022..8.25 rows=50 loops=1)\n        -> Covering index scan on tb_graph_task using IdxTaskAwaited  (cost=8535 rows=77102) (actual time=0.0206..6.45 rows=79920 loops=1)"
+  },
+  {
+    "variant": "invisible",
+    "query": "list",
+    "sql": "SELECT TaskID,StartedAt,GraphID,Status FROM tb_graph_task WHERE EngineKind='durable' AND ParentTaskID='' AND Status='RUNNING' ORDER BY StartedAt DESC,TaskID DESC LIMIT 50",
+    "ms": [
+      0.199,
+      0.196,
+      0.196,
+      0.195,
+      0.195
+    ],
+    "plan": "-> Limit: 50 row(s)  (cost=37.2 rows=50) (actual time=0.194..0.195 rows=20 loops=1)\n    -> Sort: tb_graph_task.StartedAt DESC, tb_graph_task.TaskID DESC, limit input to 50 row(s) per chunk  (cost=37.2 rows=100) (actual time=0.194..0.195 rows=20 loops=1)\n        -> Filter: (tb_graph_task.ParentTaskID = '')  (cost=37.2 rows=100) (actual time=0.159..0.191 rows=20 loops=1)\n            -> Index lookup on tb_graph_task using IdxTaskEngine (EngineKind = 'durable', Status = 'RUNNING')  (cost=37.2 rows=100) (actual time=0.0232..0.188 rows=100 loops=1)"
+  },
+  {
+    "variant": "invisible",
+    "query": "child",
+    "sql": "SELECT TaskID,ParentTaskID,ParentRunID,Slot,Status,Output,Error FROM tb_graph_task WHERE EngineKind='durable' AND Awaited=1 AND Status IN ('SUCCEEDED','FAILED','CANCELED') AND FinishedAt<'2027-01-01' AND TaskID>'' ORDER BY TaskID LIMIT 64",
+    "ms": [
+      30.7,
+      31.5,
+      30.8,
+      31.0,
+      31.5
+    ],
+    "plan": "-> Limit: 64 row(s)  (cost=178 rows=64) (actual time=31.5..31.5 rows=0 loops=1)\n    -> Filter: ((tb_graph_task.Awaited = 1) and (tb_graph_task.EngineKind = 'durable') and (tb_graph_task.`Status` in ('SUCCEEDED','FAILED','CANCELED')) and (tb_graph_task.FinishedAt < TIMESTAMP'2027-01-01 00:00:00') and (tb_graph_task.TaskID > ''))  (cost=178 rows=193) (actual time=31.5..31.5 rows=0 loops=1)\n        -> Index range scan on tb_graph_task using PRIMARY over ('' < TaskID)  (cost=178 rows=38551) (actual time=0.00704..26.5 rows=100000 loops=1)"
+  },
+  {
+    "variant": "invisible",
+    "query": "cancel",
+    "sql": "SELECT ParentTaskID,TaskID FROM tb_graph_task WHERE EngineKind='durable' AND Awaited=0 AND ParentRunID<>'' AND ParentTaskID>'' AND Status IN ('PENDING','RUNNING','WAITING') ORDER BY ParentTaskID,TaskID LIMIT 64",
+    "ms": [
+      0.0995,
+      0.0741,
+      0.0702,
+      0.0846,
+      0.072
+    ],
+    "plan": "-> Limit: 64 row(s)  (cost=15.2 rows=32) (actual time=0.0714..0.072 rows=10 loops=1)\n    -> Sort: tb_graph_task.ParentTaskID, tb_graph_task.TaskID, limit input to 64 row(s) per chunk  (cost=15.2 rows=32) (actual time=0.0714..0.0716 rows=10 loops=1)\n        -> Filter: ((tb_graph_task.EngineKind = 'durable') and (tb_graph_task.ParentRunID <> '') and (tb_graph_task.ParentTaskID > ''))  (cost=15.2 rows=32) (actual time=0.0123..0.0694 rows=10 loops=1)\n            -> Index range scan on tb_graph_task using IdxTaskAwaited over (Awaited = 0 AND Status = 'PENDING') OR (Awaited = 0 AND Status = 'RUNNING') OR (Awaited = 0 AND Status = 'WAITING'), with index condition: ((tb_graph_task.Awaited = 0) and (tb_graph_task.`Status` in ('PENDING','RUNNING','WAITING')))  (cost=15.2 rows=32) (actual time=0.0121..0.0673 rows=30 loops=1)"
+  },
+  {
+    "variant": "parent",
+    "query": "waiting",
+    "sql": "SELECT TaskID,ParentRunID,Slot FROM tb_graph_task WHERE ParentTaskID='parent' AND Awaited=1",
+    "ms": [
+      0.179,
+      0.174,
+      0.189,
+      0.182,
+      0.171
+    ],
+    "plan": "-> Index lookup on tb_graph_task using IdxTaskParent (ParentTaskID = 'parent', Awaited = 1)  (cost=48.3 rows=100) (actual time=0.0221..0.171 rows=100 loops=1)"
+  },
+  {
+    "variant": "parent",
+    "query": "cancel",
+    "sql": "SELECT ParentTaskID,TaskID FROM tb_graph_task WHERE EngineKind='durable' AND Awaited=0 AND ParentRunID<>'' AND ParentTaskID>'' AND Status IN ('PENDING','RUNNING','WAITING') ORDER BY ParentTaskID,TaskID LIMIT 64",
+    "ms": [
+      0.0815,
+      0.0742,
+      0.0723,
+      0.0722,
+      0.101
+    ],
+    "plan": "-> Limit: 64 row(s)  (cost=19.8 rows=32) (actual time=0.0999..0.101 rows=10 loops=1)\n    -> Sort: tb_graph_task.ParentTaskID, tb_graph_task.TaskID, limit input to 64 row(s) per chunk  (cost=19.8 rows=32) (actual time=0.0996..0.0999 rows=10 loops=1)\n        -> Filter: ((tb_graph_task.EngineKind = 'durable') and (tb_graph_task.ParentRunID <> '') and (tb_graph_task.ParentTaskID > ''))  (cost=19.8 rows=32) (actual time=0.0213..0.0947 rows=10 loops=1)\n            -> Index range scan on tb_graph_task using IdxTaskAwaited over (Awaited = 0 AND Status = 'PENDING') OR (Awaited = 0 AND Status = 'RUNNING') OR (Awaited = 0 AND Status = 'WAITING'), with index condition: ((tb_graph_task.Awaited = 0) and (tb_graph_task.`Status` in ('PENDING','RUNNING','WAITING')))  (cost=19.8 rows=32) (actual time=0.0208..0.0918 rows=30 loops=1)"
+  },
+  {
+    "variant": "parent",
+    "query": "child",
+    "sql": "SELECT TaskID,ParentTaskID,ParentRunID,Slot,Status,Output,Error FROM tb_graph_task WHERE EngineKind='durable' AND Awaited=1 AND Status IN ('SUCCEEDED','FAILED','CANCELED') AND FinishedAt<'2027-01-01' AND TaskID>'' ORDER BY TaskID LIMIT 64",
+    "ms": [
+      30.8,
+      30.5,
+      30.6,
+      31.4,
+      31.5
+    ],
+    "plan": "-> Limit: 64 row(s)  (cost=179 rows=64) (actual time=31.5..31.5 rows=0 loops=1)\n    -> Filter: ((tb_graph_task.Awaited = 1) and (tb_graph_task.EngineKind = 'durable') and (tb_graph_task.`Status` in ('SUCCEEDED','FAILED','CANCELED')) and (tb_graph_task.FinishedAt < TIMESTAMP'2027-01-01 00:00:00') and (tb_graph_task.TaskID > ''))  (cost=179 rows=295) (actual time=31.5..31.5 rows=0 loops=1)\n        -> Index range scan on tb_graph_task using PRIMARY over ('' < TaskID)  (cost=179 rows=58942) (actual time=0.0267..26.6 rows=100000 loops=1)"
+  },
+  {
+    "variant": "parent",
+    "query": "list",
+    "sql": "SELECT TaskID,StartedAt,GraphID,Status FROM tb_graph_task WHERE EngineKind='durable' AND ParentTaskID='' AND Status='RUNNING' ORDER BY StartedAt DESC,TaskID DESC LIMIT 50",
+    "ms": [
+      0.206,
+      0.202,
+      0.201,
+      0.202,
+      0.201
+    ],
+    "plan": "-> Limit: 50 row(s)  (cost=28.4 rows=50) (actual time=0.2..0.201 rows=20 loops=1)\n    -> Sort: tb_graph_task.StartedAt DESC, tb_graph_task.TaskID DESC, limit input to 50 row(s) per chunk  (cost=28.4 rows=100) (actual time=0.2..0.2 rows=20 loops=1)\n        -> Filter: (tb_graph_task.ParentTaskID = '')  (cost=28.4 rows=100) (actual time=0.163..0.196 rows=20 loops=1)\n            -> Index lookup on tb_graph_task using IdxTaskEngine (EngineKind = 'durable', Status = 'RUNNING')  (cost=28.4 rows=100) (actual time=0.0238..0.193 rows=100 loops=1)"
+  }
+]

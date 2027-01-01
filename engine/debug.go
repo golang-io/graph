@@ -34,7 +34,7 @@ func (d *DebugOptions) Clone() *DebugOptions {
 	if len(d.Injects) > 0 {
 		out.Injects = make(map[string]DebugInject, len(d.Injects))
 		for id, inj := range d.Injects {
-			inj.Vars = cloneMap(inj.Vars)
+			inj.Vars = CloneMap(inj.Vars)
 			out.Injects[id] = inj
 		}
 	}

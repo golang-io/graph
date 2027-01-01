@@ -128,6 +128,8 @@ func Apply(reg *node.Registry, task *engine.Task, runs []*engine.Run, ev Event, 
 		err = st.onStarted()
 	case ActivityDone:
 		err = st.onActivityDone(ev)
+	case ActivityBatch:
+		err = st.onActivityBatch(ev)
 	case ChildDone:
 		err = st.onChildDone(ev)
 	case wake:
@@ -151,6 +153,31 @@ func Apply(reg *node.Registry, task *engine.Task, runs []*engine.Run, ev Event, 
 	}
 	ch, cmds := st.finish()
 	return ch, cmds, nil
+}
+
+// onActivityBatch 共用一次工作副本。前一条可能已使其他分支落选、重试或结束，
+// 不能对整批预先判定有效性。仍有可应用的 RUNNING 时不可能发生汇合停滞，
+// 因此可在批末统一汇总状态和命令，避免派发批内已经取消的工作。
+func (st *state) onActivityBatch(events ActivityBatch) error {
+	applied := 0
+	for _, ev := range events {
+		if graph.IsTerminal(st.task.Status) {
+			break
+		}
+		r := st.runs[ev.RunID]
+		if !ev.Current(r) || r.Status != graph.RUNNING {
+			continue
+		}
+		if err := st.onActivityDone(ev); err != nil {
+			return err
+		}
+		applied++
+	}
+	// finish 负责最后一次递增。重复和过期回执不产生版本号。
+	if applied > 1 {
+		st.task.Version += int64(applied - 1)
+	}
+	return nil
 }
 
 func findRun(runs []*engine.Run, id string) *engine.Run {
@@ -335,10 +362,13 @@ func (st *state) finish() (Changes, []Command) {
 	if !st.taskDirty && len(st.dirty) == 0 && len(st.released) == 0 {
 		return Changes{}, nil
 	}
-	st.checkStalledJoin()
 	t := st.task
 	if !graph.IsTerminal(t.Status) {
-		if status := summarizeRuns(st.runs); status != "" {
+		status, stalled := summarizeRuns(st.runs)
+		if stalled != nil && st.c != nil {
+			// 所有活跃路径都在等待汇合，缺少的入边已不可能到达。
+			_ = st.nodeFailed(stalled, st.c.node(stalled.NodeID), fmt.Errorf("merge (mode=all) cannot complete: some incoming branches were not activated"))
+		} else if status != "" {
 			t.Status = status
 		}
 	}
@@ -347,85 +377,56 @@ func (st *state) finish() (Changes, []Command) {
 	for _, id := range st.dirty {
 		ch.Runs = append(ch.Runs, st.runs[id])
 	}
-	ch.Released = filterReleased(st.released, st.children)
-	return ch, collectCommands(st.children, st.cancels, ch.Runs, st.notify)
+	released, cmds := st.collectCommands(ch.Runs)
+	ch.Released = released
+	return ch, cmds
 }
 
-// checkStalledJoin 检查是否所有活跃路径均已结束、仅剩停在 Merge(all) 等待未激活分支的 Run：
-// 若图中所有活跃 Run 都只在等待汇合，
-// 说明其余入边永远不会到达，直接将该汇合节点置为 FAILED，防止 Task 永久僵死在 WAITING。
-func (st *state) checkStalledJoin() {
-	if st.c == nil || graph.IsTerminal(st.task.Status) {
-		return
-	}
-	var stalled *engine.Run
-	for _, r := range st.list(engine.Live...) {
-		if r.Status != graph.WAITING || r.WaitReason != engine.WaitJoin {
-			return
-		}
-		if stalled == nil {
-			stalled = r
-		}
-	}
-	if stalled != nil {
-		_ = st.nodeFailed(stalled, st.c.node(stalled.NodeID), fmt.Errorf("merge (mode=all) cannot complete: some incoming branches were not activated"))
-	}
-}
-
-// summarizeRuns 按 Run 汇总未结束 Task 的状态；没有未结束的 Run 时返回空（保持原状态）。
-// 纯函数，只读 runs，便于单测：存在 PENDING / RUNNING 为 RUNNING，只剩 WAITING 为 WAITING。
-func summarizeRuns(runs map[string]*engine.Run) graph.StatusCode {
-	waiting := false
+// summarizeRuns 一次遍历汇总状态并检查汇合停滞。没有活跃 Run 时返回空状态。
+// 只剩 WAITING(join) 时按最小 RunID 选择报错路径，保持原有确定顺序，无需排序。
+func summarizeRuns(runs map[string]*engine.Run) (status graph.StatusCode, stalled *engine.Run) {
+	onlyJoins := true
 	for _, r := range runs {
 		switch r.Status {
 		case graph.PENDING, graph.RUNNING:
-			return graph.RUNNING
+			return graph.RUNNING, nil
 		case graph.WAITING:
-			waiting = true
+			status = graph.WAITING
+			if r.WaitReason != engine.WaitJoin {
+				onlyJoins = false
+			} else if stalled == nil || r.RunID < stalled.RunID {
+				stalled = r
+			}
 		}
 	}
-	if waiting {
-		return graph.WAITING
+	if !onlyJoins {
+		return status, nil
 	}
-	return ""
+	return status, stalled
 }
 
-// filterReleased 只保留本次之前已存在的等待：
-// 同一次 Apply 内发起又被取消的子 Task 行从未落库（durable 不插入、immediate 不登记），
-// 它的释放不必输出，避免引擎清除不存在的标记。
-func filterReleased(released []string, children []StartChild) []string {
-	started := make(map[string]bool, len(children))
-	for _, sc := range children {
+// collectCommands 复用本轮新建子任务的索引。新建后又取消的子任务从未落库，
+// 不输出释放、启动或取消命令。其余命令按启动、取消、执行、通知父任务的顺序输出。
+func (st *state) collectCommands(runs []*engine.Run) (released []string, cmds []Command) {
+	started := make(map[string]bool, len(st.children))
+	for _, sc := range st.children {
 		started[sc.Task.TaskID] = true
 	}
-	var out []string
-	for _, id := range released {
+	for _, id := range st.released {
 		if !started[id] {
-			out = append(out, id)
+			released = append(released, id)
 		}
 	}
-	return out
-}
-
-// collectCommands 按固定顺序组装命令：
-// StartChild（跳过同批次又被取消的）、CancelChild（跳过同批次新发起的）、
-// PENDING Run 的 ExecuteActivity、最后的 NotifyParent。纯函数，只做过滤与排序。
-func collectCommands(children []StartChild, cancels []string, runs []*engine.Run, notify *NotifyParent) []Command {
-	started := make(map[string]bool, len(children))
-	for _, sc := range children {
-		started[sc.Task.TaskID] = true
-	}
-	canceled := make(map[string]bool, len(cancels))
-	for _, id := range cancels {
+	canceled := make(map[string]bool, len(st.cancels))
+	for _, id := range st.cancels {
 		canceled[id] = true
 	}
-	var cmds []Command
-	for _, sc := range children {
+	for _, sc := range st.children {
 		if !canceled[sc.Task.TaskID] {
 			cmds = append(cmds, sc)
 		}
 	}
-	for _, id := range cancels {
+	for _, id := range st.cancels {
 		if !started[id] {
 			cmds = append(cmds, CancelChild{ChildTaskID: id})
 		}
@@ -438,8 +439,8 @@ func collectCommands(children []StartChild, cancels []string, runs []*engine.Run
 			})
 		}
 	}
-	if notify != nil {
-		cmds = append(cmds, *notify)
+	if st.notify != nil {
+		cmds = append(cmds, *st.notify)
 	}
-	return cmds
+	return released, cmds
 }

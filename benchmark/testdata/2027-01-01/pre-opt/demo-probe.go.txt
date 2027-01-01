@@ -1,0 +1,129 @@
+package example_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/golang-io/graph"
+	"github.com/golang-io/graph/engine"
+	"github.com/golang-io/graph/engine/durable"
+	"github.com/golang-io/graph/engine/kernel"
+	"github.com/golang-io/graph/test"
+	"gorm.io/gorm"
+)
+
+// TestMeasureBefore 使用已存在的原图、节点轨迹和结果校验，计时范围仅为 Start 到观察到终态。
+func TestMeasureBefore(t *testing.T) {
+	dbType := "sqlite"
+	path := filepath.Join(t.TempDir(), "probe.db")
+	if os.Getenv("GRAPH_EXAMPLE_MYSQL_DSN") == "" {
+		test.MustOpen(t, path)
+	} else {
+		dbType = "mysql"
+	}
+	db := demoDB(t, path)
+	var present bool
+	if err := db.Raw("SELECT EXISTS(SELECT 1 FROM tb_graph_task) OR EXISTS(SELECT 1 FROM tb_graph_run)").Row().Scan(&present); err != nil || present {
+		t.Fatalf("requires empty tables: %v", err)
+	}
+	for _, c := range demoCases() {
+		if c.id != "demo_perf_1000" || c.name != "default" {
+			continue
+		}
+		ref := runExample(t, c, path, db, "serial", 1, 0)
+		for round := 0; round <= 3; round++ {
+			t.Run(fmt.Sprintf("%s_%d", dbType, round), func(t *testing.T) {
+				tr := new(executionTrace)
+				var engines []engine.Engine
+				var queries, taskReads, graphs, fullReads, fullRows, updates, inputWrites, taskWrites, runInserts, insertRows atomic.Int64
+				// 仅统计引擎执行池，不包含终态观测、比对及测试清理连接。
+				for range 3 {
+					pool := demoDB(t, path)
+					if err := pool.Callback().Query().After("gorm:query").Register("probe:query", func(tx *gorm.DB) {
+						if tx.Error != nil {
+							return
+						}
+						queries.Add(1)
+						switch tx.Statement.Dest.(type) {
+						case *engine.Task:
+							taskReads.Add(tx.RowsAffected)
+							if strings.Contains(tx.Statement.SQL.String(), "`Graph`") || strings.Contains(tx.Statement.SQL.String(), "SELECT *") {
+								graphs.Add(tx.RowsAffected)
+							}
+						case *[]durable.DurableRun:
+							fullReads.Add(1)
+							fullRows.Add(tx.RowsAffected)
+						}
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if err := pool.Callback().Update().After("gorm:update").Register("probe:update", func(tx *gorm.DB) {
+						if tx.Error != nil {
+							return
+						}
+						updates.Add(1)
+						if tx.Statement.Table == "tb_graph_task" {
+							taskWrites.Add(1)
+							if strings.Contains(tx.Statement.SQL.String(), "`Input`=") {
+								inputWrites.Add(1)
+							}
+						}
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if err := pool.Callback().Create().After("gorm:create").Register("probe:insert", func(tx *gorm.DB) {
+						if tx.Error == nil && tx.Statement.Table == "tb_graph_run" {
+							runInserts.Add(1)
+							insertRows.Add(tx.RowsAffected)
+						}
+					}); err != nil {
+						t.Fatal(err)
+					}
+					engines = append(engines, demoEngine(t, pool, tr, 4, 30*time.Second))
+				}
+				ticket := kernel.NewID()
+				req := c.request(t, ticket, graph.ExecParallel)
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+				defer cancel()
+				runtime.GC()
+				var a, b runtime.MemStats
+				runtime.ReadMemStats(&a)
+				start := time.Now()
+				rec, err := engines[0].Start(ctx, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				waitPersisted(t, ctx, db, rec.TaskID)
+				elapsed := time.Since(start)
+				runtime.ReadMemStats(&b)
+				for _, e := range engines {
+					if err := e.Close(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				calls := tr.snapshot(t)
+				ref.compare(t, inspectResult(t, db, c, ticket, rec.TaskID, engine.KindDurable, calls, invocation{}))
+				activities := 0
+				for _, x := range calls {
+					if x.Activity {
+						activities++
+					}
+				}
+				if activities != 254 || len(calls) != 1136 {
+					t.Fatalf("events=%d activities=%d", len(calls), activities)
+				}
+				fields := map[string]any{"db": dbType, "round": round, "elapsed_nsec": elapsed.Nanoseconds(), "alloc_bytes": b.TotalAlloc - a.TotalAlloc, "allocs": b.Mallocs - a.Mallocs, "gc": b.NumGC - a.NumGC, "activities": activities, "inline_records": len(calls) - activities, "queries": queries.Load(), "task_reads": taskReads.Load(), "graph_reads": graphs.Load(), "full_run_reads": fullReads.Load(), "full_run_rows": fullRows.Load(), "updates": updates.Load(), "task_updates": taskWrites.Load(), "input_writes": inputWrites.Load(), "run_inserts": runInserts.Load(), "insert_rows": insertRows.Load()}
+				raw, _ := json.Marshal(fields)
+				fmt.Println("MEASURE", string(raw))
+			})
+		}
+	}
+}

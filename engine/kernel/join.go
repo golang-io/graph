@@ -42,7 +42,10 @@ func (st *state) branch(p *engine.Run, e graph.Edge, outs engine.Outputs) *engin
 	child := &engine.Run{
 		RunID: st.env.newID(), TaskID: p.TaskID, EngineKind: p.EngineKind,
 		NodeID: e.ToNode(), FromEdgeID: e.ID,
-		Outputs: outs, Status: graph.PENDING, CreatedAt: st.now,
+		Outputs: outs, Status: graph.PENDING,
+		// Merge(any) 可能在 enter 前跳过此分支。先用创建时间填充 StartedAt，
+		// 避免向严格模式的 MySQL 写入零日期；实际进入节点时由 enter 重设时间和访问计数。
+		StartedAt: st.now, CreatedAt: st.now,
 	}
 	st.insert(child)
 	return child
@@ -56,12 +59,14 @@ func (st *state) branch(p *engine.Run, e graph.Edge, outs engine.Outputs) *engin
 func (st *state) arrive(r *engine.Run, inEdges []graph.Edge) error {
 	joinID := r.NodeID
 	via := r.FromEdgeID
-	if st.hasTriggered(joinID, r.RunID) {
+	waiter, triggered := st.joinState(joinID, r.RunID)
+	if triggered {
 		r.NodeID = edgeSourceNode(inEdges, via, r.NodeID)
 		st.skip(r)
-		return st.ended(r)
+		// 迟到分支可能是最后一条活跃路径。
+		st.finishIfIdle()
+		return nil
 	}
-	waiter := st.findWaitingJoin(joinID, r.RunID)
 	if waiter == nil {
 		if st.resolveJoinMode(joinID, r.Outputs) == node.JoinAny {
 			st.skipLosers(joinID, r.RunID)
@@ -73,7 +78,11 @@ func (st *state) arrive(r *engine.Run, inEdges []graph.Edge) error {
 		return nil
 	}
 
-	waiter.Arrivals = maps.Clone(waiter.Arrivals)
+	// 已有 waiter 首次接收入边才复制。当前 Apply 内新建或已登记过入边的
+	// waiter 使用自己的 Arrivals，同批后续分支可直接追加，不修改输入快照。
+	if !st.seen[waiter.RunID] {
+		waiter.Arrivals = maps.Clone(waiter.Arrivals)
+	}
 	if waiter.Arrivals == nil {
 		waiter.Arrivals = map[string]engine.Outputs{}
 	}
@@ -86,6 +95,10 @@ func (st *state) arrive(r *engine.Run, inEdges []graph.Edge) error {
 	r.Status = graph.SUCCEEDED
 	st.save(r)
 
+	// 数量不足时不必逐边检查；齐备时仍核对每条边，不能只凭数量放行。
+	if len(waiter.Arrivals) < len(inEdges) {
+		return nil
+	}
 	for _, edge := range inEdges {
 		if _, ok := waiter.Arrivals[edge.ID]; !ok {
 			return nil
@@ -137,39 +150,38 @@ func hasDynamicInput(inputs map[string]graph.InputRef) bool {
 	return false
 }
 
-// hasTriggered 报告汇合节点是否已完成或已通过门控（含活动执行、重试延迟与子任务等待）。
-// Seq=0 的 Run 是 fork 预建但尚未 enter 的分支，WAITING(join) 尚未通过门控，都不算触发。
-func (st *state) hasTriggered(nodeID, excludeRunID string) bool {
+// joinState 一次遍历区分已触发的汇合与尚在收集入边的 waiter。
+// 触发记录优先；选择 waiter 时保留原先按 RunID 升序取第一条的规则，无需排序。
+func (st *state) joinState(nodeID, excludeRunID string) (waiter *engine.Run, triggered bool) {
 	for _, other := range st.runs {
 		if other.RunID == excludeRunID {
 			continue
 		}
 		if other.Outputs[nodeID] != nil {
-			return true
+			return nil, true
 		}
-		if other.NodeID == nodeID && other.Seq > 0 {
-			switch other.Status {
-			case graph.PENDING, graph.RUNNING:
-				return true
-			case graph.WAITING:
-				// 只有 join 等待尚未通过门控，外部条件等待不能重复进入。
-				if other.WaitReason != engine.WaitJoin {
-					return true
-				}
+		// Seq=0 的预建分支还未进入节点，不参与门控。
+		if other.NodeID != nodeID || other.Seq == 0 {
+			continue
+		}
+		switch other.Status {
+		case graph.PENDING, graph.RUNNING:
+			return nil, true
+		case graph.SUCCEEDED:
+			// 自定义汇合直接 Finish 时只设置 Output（即使为空对象），不会写 Outputs[nodeID]。
+			if other.Output != nil {
+				return nil, true
+			}
+		case graph.WAITING:
+			if other.WaitReason != engine.WaitJoin {
+				return nil, true
+			}
+			if waiter == nil || other.RunID < waiter.RunID {
+				waiter = other
 			}
 		}
 	}
-	return false
-}
-
-// findWaitingJoin 查找当前正停在汇合节点 nodeID 上等待其余入边的 Run。
-func (st *state) findWaitingJoin(nodeID, excludeRunID string) *engine.Run {
-	for _, other := range st.list(graph.WAITING) {
-		if other.RunID != excludeRunID && other.NodeID == nodeID && other.WaitReason == engine.WaitJoin {
-			return other
-		}
-	}
-	return nil
+	return waiter, false
 }
 
 // skipLosers 在 Merge(any) 首条入边触发后，将所有仅通向该汇合节点的其余未结束 Run 置为 SKIPPED 并取消其子 Task。

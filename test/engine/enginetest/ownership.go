@@ -27,18 +27,29 @@ func runOwnership(t *testing.T, open OpenDB, build engine.Builder) {
 			g := G([]graph.Node{N("fork", builtin.Parallel, nil), N("join", builtin.Merge, builtin.MergeInput{Mode: mode}), end(nil)},
 				left, right, E("join", "finish"))
 			s := e.done(e.start(g, nil, engine.TaskPolicy{}), graph.SUCCEEDED)
-			var ends int
+			var ends, skipped int
 			for _, r := range s.Runs {
 				if r.NodeID == "finish" && r.Status == graph.SUCCEEDED {
 					ends++
 				}
+				// any 的落选分支在首次 enter 前被跳过。创建时间用于持久化，
+				// 但不能把这条分支记为已访问节点或发起过业务尝试。
+				if r.Status == graph.SKIPPED {
+					skipped++
+					if r.Seq != 0 || r.Attempt != 0 || r.StartedAt.IsZero() || !r.StartedAt.Equal(r.CreatedAt) {
+						t.Fatalf("skipped branch: seq=%d attempt=%d started=%v created=%v", r.Seq, r.Attempt, r.StartedAt, r.CreatedAt)
+					}
+				}
+			}
+			if mode == node.JoinAny && skipped != 1 {
+				t.Fatalf("skipped branches = %d, want 1", skipped)
 			}
 			if ends != 1 {
 				t.Fatalf("finish visits = %d, want 1", ends)
 			}
 		})
 	}
-	for _, mode := range []string{"running", "retry", "subgraph"} {
+	for _, mode := range []string{"running", "retry", "subgraph", "finish"} {
 		t.Run("AnyJoin/"+mode, func(t *testing.T) { anyJoinStable(t, open, build, mode) })
 	}
 	t.Run("NestedSchemaSnapshot", func(t *testing.T) {
@@ -187,6 +198,10 @@ func anyJoinStable(t *testing.T, open OpenDB, build engine.Builder, mode string)
 			if retry && in.Key.Attempt == 1 {
 				return node.NodeOutput{}, errors.New("retry once")
 			}
+			// 直接结束当前路径，不会像 Continue 一样在 Outputs 中留下节点名。
+			if mode == "finish" {
+				return node.Finish(map[string]any{"winner": in.Key.RunID}), nil
+			}
 			select {
 			case <-releaseJoin:
 				return node.Continue(nil, ""), nil
@@ -229,6 +244,18 @@ func anyJoinStable(t *testing.T, open OpenDB, build engine.Builder, mode string)
 	}
 	id := e.start(g, nil, policy)
 	waitOwnershipSignal(t, joined)
+	// 等首条路径的 Finish 真正提交后再让 hub 分叉。hub 还通往 tail，
+	// 不会被首次 any 汇合取消，因此其另一条入边一定会迟到。
+	if mode == "finish" {
+		waitOwnershipRun(t, e, id, func(s engine.TaskSnapshot) bool {
+			for _, r := range s.Runs {
+				if r.NodeID == "join" && r.Status == graph.SUCCEEDED && r.Output["winner"] == r.RunID {
+					return true
+				}
+			}
+			return false
+		})
+	}
 	if retry {
 		waitOwnershipRun(t, e, id, func(s engine.TaskSnapshot) bool {
 			for _, r := range s.Runs {
@@ -262,9 +289,16 @@ func anyJoinStable(t *testing.T, open OpenDB, build engine.Builder, mode string)
 	if calls.Load() != want {
 		t.Fatalf("join called %d times, want %d", calls.Load(), want)
 	}
-	var tailDone bool
+	var tailDone, lateSkipped bool
 	for _, r := range s.Runs {
 		tailDone = tailDone || (r.NodeID == "tail" && r.Status == graph.SUCCEEDED)
+		lateSkipped = lateSkipped || (r.NodeID == "hub" && r.Status == graph.SKIPPED)
+		if mode == "finish" && r.NodeID == "join" && s.Task.Output["winner"] != r.RunID {
+			t.Fatalf("lost first Finish output: %v", s.Task.Output)
+		}
+	}
+	if mode == "finish" && !lateSkipped {
+		t.Fatal("late branch was not skipped")
 	}
 	if !tailDone {
 		t.Fatal("hub tail path did not complete")

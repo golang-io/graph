@@ -4,10 +4,12 @@
 //   - 图语义全部由 engine/kernel 的 Apply 决定；本包只负责调度与持久化。本包的策略数据（租约、
 //     已保存的结果、子 Task 的等待标记）定义在本包的表行结构 DurableTask / DurableRun 中，engine 与内核不感知（设计文档第 2 节）；
 //   - 每次写回是一个事务：锁 Task 行 → 读取该 Task 的全部 Run 并按 Awaited 构造等待视图 → Apply → 写回 → 提交（store.go）；
-//   - Run 行即任务队列：多个 worker（可跨进程）用条件更新竞争领取到期的 PENDING Run，
-//     领取时 LeaseToken 加 1；活动节点在事务外执行并定期续租（worker.go）；
+//   - Run 行即任务队列：调度器统一发现到期的 PENDING Run。支持 SKIP LOCKED 的 MySQL/InnoDB
+//     在短事务内批量领取，其他环境用单行条件更新竞争领取；两条路径都递增 LeaseToken，
+//     worker 在事务外执行活动节点并定期续租（worker.go）；
 //   - 按 GraphID 引用的子图在事务外加载：Apply 返回 Changes.NeedGraphs 时回滚，加载后重做事务（store.go txn）；
 //   - 执行结果先用单行条件更新写入自己的 Run（DurableRun.Result，不锁 Task 行），再在写回事务中应用；
+//     同一 Task 的多个已保存结果可合并提交，按有效结果逐条计入 Version 和提交通知；
 //     写回失败时结果仍在库中，恢复扫描在租约过期后应用它，不重新执行节点；
 //   - 写回事务内只有本事务的读写与纯计算（kernel.Apply），Observer 回调在提交后调用；
 //   - 跨 Task 动作（NotifyParent / CancelChild）在提交后各自用独立事务投递；
@@ -35,20 +37,63 @@ import (
 // Options 是 durable 的调度参数；零值使用默认值。
 type Options struct {
 	Workers       int           // 本进程的 worker 数，默认 CPU 数（至少 2）
-	LeaseDuration time.Duration // 执行租约，默认 30s；每 1/3 续租一次，恢复扫描也按这个间隔运行
+	LeaseDuration time.Duration // 执行租约，默认 30s；每 1/3 续租一次
 	PollInterval  time.Duration // 没有可领取的 Run 时的轮询间隔，默认 100ms
 	// RecoveryMode 为 true 时完全只读：不启动 worker 与恢复扫描、不回收租约、不补发投递，
 	// 拒绝 Start 与 Signal，只允许查询，便于运维检查数据库中的执行状态（迁移计划第 34 条）。
 	RecoveryMode bool
+	// RecoveryInterval 是检查过期租约和待补偿事件的基础周期，默认取 2s 和租期的 1/3 中较小者。
+	// 首轮立即扫描，后续正常周期和满页间隔额外增加不足 10% 的随机等待。
+	RecoveryInterval time.Duration
+	// RecoveryBatchSize 限制每类恢复扫描每页处理的候选数（默认 64，最大 500）。
+	// RecoveryBatchInterval 是满页后继续扫描前的最短等待（默认 250ms，上限为正常扫描周期）。
+	RecoveryBatchSize     int
+	RecoveryBatchInterval time.Duration
+
+	// ClaimBatchSize 是单次领取的批次上限，非正值默认 32，最大为 Workers。
+	ClaimBatchSize int
+	// ClaimConcurrency 是调度器并发领取（CAS）的上限，非正值默认 4，SQLite 默认 1；
+	// 显式设置的正值同样不超过 ClaimBatchSize。MySQL 批量锁定路径不启动 CAS 领取池。
+	ClaimConcurrency int
+	// MaxRelayCount 是每次调度分发后可直接接力的次数，不计首次执行；零值默认 8，负数禁用接力。
+	// 达到上限后归还执行额度，后继 Run 由调度器按到期顺序重新领取。
+	MaxRelayCount int
 }
 
-func (o Options) normalize() Options {
+// normalize 按当前实例的数据库方言补齐默认值，先确定执行额度，再限制批次和领取并发数。
+func (o Options) normalize(dialect string) Options {
 	if o.Workers <= 0 {
 		o.Workers = max(2, runtime.NumCPU())
+	}
+	if o.ClaimBatchSize <= 0 {
+		o.ClaimBatchSize = 32
+	}
+	o.ClaimBatchSize = min(o.ClaimBatchSize, o.Workers)
+	if o.ClaimConcurrency <= 0 {
+		o.ClaimConcurrency = 4
+		// SQLite 同一时刻只有一个写事务，默认串行领取，仍允许调用方显式调整。
+		if dialect == "sqlite" {
+			o.ClaimConcurrency = 1
+		}
+	}
+	o.ClaimConcurrency = min(o.ClaimConcurrency, o.ClaimBatchSize)
+	if o.MaxRelayCount == 0 {
+		o.MaxRelayCount = 8
 	}
 	if o.LeaseDuration <= 0 {
 		o.LeaseDuration = 30 * time.Second
 	}
+	if o.RecoveryInterval <= 0 {
+		o.RecoveryInterval = min(2*time.Second, o.LeaseDuration/3)
+	}
+	if o.RecoveryBatchSize <= 0 {
+		o.RecoveryBatchSize = 64
+	}
+	o.RecoveryBatchSize = min(o.RecoveryBatchSize, 500)
+	if o.RecoveryBatchInterval <= 0 {
+		o.RecoveryBatchInterval = 250 * time.Millisecond
+	}
+	o.RecoveryBatchInterval = min(o.RecoveryBatchInterval, o.RecoveryInterval)
 	if o.PollInterval <= 0 {
 		o.PollInterval = 100 * time.Millisecond
 	}
@@ -58,19 +103,24 @@ func (o Options) normalize() Options {
 // Engine 是 durable 引擎。
 //
 // 生命周期使用两个 context：
-//   - stop：Close 开始时取消，worker 停止领取、恢复扫描停止，Start / Signal 被拒绝；
+//   - stop：StopScheduling 或 Close 时取消，停止领取、接力和恢复扫描；
+//     Runtime 已接纳但还在路由中的 Start / Signal 仍可进入，直到引擎自身 Close 开始；
 //   - life：Close 的 ctx 到期时取消，中断仍在执行的活动节点并丢弃其结果（Run 保持 RUNNING，由租约过期回收）。
 //
-// 数据库访问不使用这两个 context：已开始的事务总是执行完，避免中途打断导致写回不完整。
+// 候选查询和恢复扫描的只读查询随 stop 取消；已开始的领取写入和状态写回事务不受 stop 中断。
+// 活动加载、执行、续租与结果保存使用 life 派生的上下文，正常关闭期间仍可完成。
 type Engine struct {
 	cfg engine.EngineConfig
 	opt Options
+	// skipLocked 仅在启动时检测一次，启动调度器后不再改变领取方式。
+	skipLocked bool
 
 	mu                     sync.Mutex
+	closeDone              chan struct{} // 首次 Close 在 mu 保护下创建，所有后台工作结束后关闭
 	stop, life             context.Context
 	cancelStop, cancelLife context.CancelFunc
-	wg                     sync.WaitGroup // worker、恢复扫描与在途写入调用（Start / Signal）
-	kick                   chan struct{}  // 有新的到期 Run 时唤醒本进程空闲的 worker
+	wg                     sync.WaitGroup // 调度器（含领取池、执行池）、恢复扫描与在途写入调用（Start / Signal）
+	kick                   chan struct{}  // 容量 1：有到期 Run 待扫描，不记录任务数量
 	local                  sync.Map       // RunID → 本进程执行中节点的取消函数
 
 	// drop 只供测试使用：返回 true 的提交后投递被丢弃，模拟「提交后、投递前进程退出」。
@@ -88,44 +138,35 @@ func Build(ctx context.Context, cfg engine.EngineConfig) (engine.Engine, error) 
 }
 
 // With 返回使用指定 Options 的 engine.Builder。
-// 非恢复模式下先建表、执行一次恢复扫描（回收过期租约、补发投递），再启动 worker 与周期恢复扫描，由 Close 停止；
-// 恢复模式（RecoveryMode 为 true）完全只读：跳过建表迁移（不执行任何 DDL），不运行恢复扫描与 worker。
-//
-// With returns an engine.Builder configured with opt; RecoveryMode skips DDL migration and background workers.
+// 启动不校验或迁移表结构。普通实例探测领取能力后启动调度与恢复；
+// RecoveryMode 仅提供查询，不启动后台工作。
 func With(opt Options) engine.Builder {
 	return func(ctx context.Context, cfg engine.EngineConfig) (engine.Engine, error) {
 		if err := cfg.Check(); err != nil {
 			return nil, err
 		}
-		opt := opt.normalize()
+		opt := opt.normalize(cfg.DB.Dialector.Name())
 		e := &Engine{
 			cfg: cfg, opt: opt,
-			kick: make(chan struct{}, opt.Workers),
+			kick: make(chan struct{}, 1),
 		}
 		e.stop, e.cancelStop = context.WithCancel(context.Background())
 		e.life, e.cancelLife = context.WithCancel(context.Background())
 		if opt.RecoveryMode {
 			return e, nil
 		}
-		if err := migrate(ctx, cfg.DB); err != nil {
+		e.skipLocked = supportsSkipLocked(ctx, cfg.DB)
+		// 能力探测允许降级为 CAS，但调用方已取消构造时不能启动后台协程。
+		if err := ctx.Err(); err != nil {
 			e.cancelStop()
 			e.cancelLife()
 			return nil, err
 		}
-		if err := e.recoverOnce(); err != nil {
-			e.cancelStop()
-			e.cancelLife()
-			return nil, err
-		}
-		e.wg.Go(e.schedule)
+		// 恢复扫描与调度互不等待；调度器负责等两个协程池退出后再返回。
+		e.wg.Go(e.recoverLoop)
+		e.wg.Go(e.dispatch)
 		return e, nil
 	}
-}
-
-// env 返回一次 Apply 的环境。Env 只做内存计算；已加载的子图（Env.Graphs）由 applyIn 从 batch 填入，
-// 缺少时由 txn 在事务外加载（engine.LoadGraphs）。
-func (e *Engine) env() kernel.Env {
-	return kernel.Env{Now: e.cfg.Now()}
 }
 
 // Kind 返回引擎标识。
@@ -141,7 +182,8 @@ func (e *Engine) admit(ctx context.Context) error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.stop.Err() != nil {
+	// 仅在 Close 开始后禁止登记新写入；提前停止调度不代表上层已排空在途请求。
+	if e.closeDone != nil {
 		return fmt.Errorf("%w: engine closed", engine.ErrUnsupported)
 	}
 	e.wg.Add(1)
@@ -154,13 +196,14 @@ func (e *Engine) Start(ctx context.Context, req engine.StartRequest) (engine.Rec
 		return engine.Receipt{}, err
 	}
 	defer e.wg.Done()
-	t, err := kernel.NewTask(engine.KindDurable, req, e.cfg.Nodes, e.env())
+	// Task 创建时间由引擎时钟确定；每次写回事务再读取本次推进时间。
+	t, err := kernel.NewTask(engine.KindDurable, req, e.cfg.Nodes, kernel.Env{Now: e.cfg.Now()})
 	if err != nil {
 		return engine.Receipt{}, err
 	}
 	b, err := e.txn(ctx, func(tx *gorm.DB, b *batch) error {
-		_, err := e.applyIn(tx, t, nil, act{ev: kernel.Started{}}, true, b)
-		return err
+		// 首次写入没有历史 Run，旧行索引为 nil，和子 Task 初始化走同一路径。
+		return e.applyIn(tx, t, nil, nil, act{ev: kernel.Started{}}, b)
 	})
 	if err != nil {
 		return engine.Receipt{}, err
@@ -181,7 +224,8 @@ func (e *Engine) Signal(ctx context.Context, taskID string, sig engine.Signal) (
 	if err != nil {
 		return engine.Receipt{}, err
 	}
-	b, err := e.event(ctx, taskID, func(*engine.Task, map[string]*DurableRun) act { return act{ev: ev} })
+	// 外部控制事件没有本地执行快照，直接在锁内获取完整 Task。
+	b, err := e.event(ctx, taskID, writeRequest{ev: ev})
 	if err != nil {
 		return engine.Receipt{}, err
 	}
@@ -214,20 +258,43 @@ func (e *Engine) Watch(ctx context.Context, taskID string) (<-chan engine.TaskSn
 	}), nil
 }
 
-// Close 停止领取新的 Run 与恢复扫描，等待执行中的活动节点结束并正常写回（设计文档 8.7）。
-// ctx 到期时中断仍在执行的节点、丢弃其结果并返回 ctx 的错误；这些 Run 保持 RUNNING，
-// 由其他进程（或下次启动）在租约过期后按执行器失联回收（recover.go reclaimExpired）。
+// StopScheduling 单向停止新领取、接力及恢复扫描，不等待在途执行结束。
+// 供 Runtime 在排空请求前调用，可重复调用；仍接受写入且维持在途节点的续租，最终须调用 Close。
+func (e *Engine) StopScheduling() { e.cancelStop() }
+
+// Close 停止新领取、接力和恢复扫描，交还未开始的 Run，等待执行中的节点和已接纳的写入完成。
+// 任一调用方超时都会中断仍在执行的节点，未完成的 RUNNING Run 由租约恢复处理。
+// 多次调用共享同一个完成信号；超时返回后可以再次调用 Close 等待实际退出。
 func (e *Engine) Close(ctx context.Context) error {
 	e.mu.Lock()
-	e.cancelStop()
+	if e.closeDone == nil {
+		// 与 admit 共用互斥锁，确保 Wait 开始后不会再登记新的 Start 或 Signal。
+		e.closeDone = make(chan struct{})
+		// 已到期的关闭没有交接时间，直接由租约恢复，不能再启动新的写入。
+		if ctx.Err() != nil {
+			e.cancelLife()
+		}
+		e.StopScheduling()
+		go func() {
+			e.wg.Wait()
+			e.cancelLife()
+			close(e.closeDone)
+		}()
+	}
+	done := e.closeDone
 	e.mu.Unlock()
-	done := make(chan struct{})
-	go func() { e.wg.Wait(); close(done) }()
-	defer e.cancelLife()
+
+	// 已完全退出时重复关闭直接成功，即使调用方传入的上下文已到期。
+	select {
+	case <-done:
+		return nil
+	default:
+	}
 	select {
 	case <-done:
 		return nil
 	case <-ctx.Done():
+		e.cancelLife()
 		return ctx.Err()
 	}
 }

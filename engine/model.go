@@ -8,7 +8,7 @@ import (
 )
 
 // 本文件定义两个引擎共用的执行表，同一个结构体既是表结构也是 JSON 视图：
-// 列名、JSON 键、Go 字段名完全相同。每个字段都显式写 column 标签，列名不依赖
+// 对外字段的列名、JSON 键、Go 字段名相同。每个字段都显式写 column 标签，列名不依赖
 // NamingStrategy（当前为 NoLowerCase: true，换策略也不会改列名）。
 //
 //   - Task（tb_graph_task）：一个图版本的一次完整执行。
@@ -45,7 +45,7 @@ type Task struct {
 	// GraphVersion 是执行的图定义版本号；临时图为 0。map 循环体等内嵌子图的子 Task 沿用父 Task 的
 	// GraphID / GraphVersion，因此二者不能唯一确定 Task 执行的图，执行以 Graph 快照为准。
 	GraphVersion int64 `gorm:"column:GraphVersion" json:"GraphVersion"`
-	// Version 是 Task 的写回计数：每次写回（Task 或任一 Run 有改动）由内核加 1；用于 Watch 判断变化与回执。
+	// Version 按改变 Task 或 Run 的事件数递增；合并提交多个结果时可一次增长多个版本，供 Watch 判断变化与回执使用。
 	Version int64            `gorm:"column:Version" json:"Version"`
 	Status  graph.StatusCode `gorm:"column:Status;size:16;index:IdxTaskStatus;index:IdxTaskEngine,priority:2" json:"Status"`
 	Policy  TaskPolicy       `gorm:"column:Policy;serializer:graphjson" json:"Policy"`
@@ -55,7 +55,7 @@ type Task struct {
 	// Paused 由 Pause 写入；之后到达活动节点的 Run 进入 WAITING(debug)。
 	Paused bool `gorm:"column:Paused" json:"Paused"`
 	// ParentTaskID / ParentRunID：子图 Task 指向父 Task 及父 Task 中等待它的 Run。
-	ParentTaskID string `gorm:"column:ParentTaskID;size:64;index:IdxTaskParent;index:IdxTaskList,priority:2" json:"ParentTaskID,omitempty"`
+	ParentTaskID string `gorm:"column:ParentTaskID;size:64;index:IdxTaskParent,priority:1;index:IdxTaskList,priority:2" json:"ParentTaskID,omitempty"`
 	ParentRunID  string `gorm:"column:ParentRunID;size:64" json:"ParentRunID,omitempty"`
 	// Slot 是父 Run 发起本子 Task 时的 Spawn.Slot；子 Task 结束时随 ChildDone 交回父 Run，
 	// 父 Run 按 Slot → TaskID 核对是否仍在等待它。
@@ -68,6 +68,8 @@ type Task struct {
 	StartedAt  time.Time   `gorm:"column:StartedAt;index:IdxTaskGraph,priority:2;index:IdxTaskList,priority:3" json:"StartedAt"`
 	FinishedAt *time.Time  `gorm:"column:FinishedAt" json:"FinishedAt,omitempty"`
 	CreatedAt  time.Time   `gorm:"column:CreatedAt" json:"CreatedAt"`
+	// UpdatedAt 由 GORM 维护，仅记录数据库行的更新时间，不改变快照或 Watch 协议。
+	UpdatedAt time.Time `gorm:"column:UpdatedAt" json:"-"`
 }
 
 // TableName 固定表名。
@@ -80,8 +82,8 @@ func (t *Task) Clone() *Task {
 	}
 	out := *t
 	out.Policy.Debug = t.Policy.Debug.Clone()
-	out.Input = cloneMap(t.Input)
-	out.Output = cloneMap(t.Output)
+	out.Input = CloneMap(t.Input)
+	out.Output = CloneMap(t.Output)
 	out.Graph = t.Graph.Clone()
 	if t.FinishedAt != nil {
 		at := *t.FinishedAt
@@ -136,8 +138,6 @@ func CloneValue(v any) any {
 	}
 }
 
-func cloneMap(m map[string]any) map[string]any { return CloneMap(m) }
-
 // WaitReason 说明 Run 为什么不在执行，是 Run.WaitReason 的取值，只在 WAITING 时非空。
 // 外部事件唤醒只重新调度当前活动节点，不放行调试等待，也不消耗重试次数。
 //
@@ -162,8 +162,9 @@ const (
 //
 // Run is the scheduling unit of a Task (table tb_graph_run).
 type Run struct {
-	RunID      string `gorm:"column:RunID;primaryKey;size:64" json:"RunID"`
-	TaskID     string `gorm:"column:TaskID;size:64;index:IdxRunTask,priority:1" json:"TaskID"`
+	RunID string `gorm:"column:RunID;primaryKey;size:64" json:"RunID"`
+	// 写回和快照均按 TaskID 获取全部路径。索引不包含频繁改变的 Status。
+	TaskID     string `gorm:"column:TaskID;size:64;index:IdxRunTask" json:"TaskID"`
 	EngineKind string `gorm:"column:EngineKind;size:32" json:"EngineKind"`
 
 	// 位置与数据。
@@ -179,14 +180,16 @@ type Run struct {
 	Arrivals map[string]Outputs `gorm:"column:Arrivals;serializer:graphjson" json:"Arrivals,omitempty"`
 
 	// 调度。
-	Status      graph.StatusCode `gorm:"column:Status;size:16;index:IdxRunTask,priority:2" json:"Status"`
+	Status      graph.StatusCode `gorm:"column:Status;size:16" json:"Status"`
 	WaitReason  WaitReason       `gorm:"column:WaitReason;size:16" json:"WaitReason,omitempty"`
 	AvailableAt int64            `gorm:"column:AvailableAt" json:"AvailableAt,omitempty"` // Unix 毫秒；PENDING 的最早执行时间，external 的复查截止时间（0 不限）
 	// Attempt 是当前节点访问的第几次尝试，从 1 开始；只由内核修改，只在业务重试时加 1。
 	Attempt   int       `gorm:"column:Attempt" json:"Attempt"`
 	Error     string    `gorm:"column:Error" json:"Error,omitempty"`
-	StartedAt time.Time `gorm:"column:StartedAt" json:"StartedAt"` // 进入当前节点的时刻
+	StartedAt time.Time `gorm:"column:StartedAt" json:"StartedAt"` // 进入当前节点的时刻；尚未进入的预建分支（Seq=0）取 CreatedAt
 	CreatedAt time.Time `gorm:"column:CreatedAt" json:"CreatedAt"`
+	// UpdatedAt 包括领取、续租和保存结果等写入，不用于判断租约或节点执行时间。
+	UpdatedAt time.Time `gorm:"column:UpdatedAt" json:"-"`
 }
 
 // TableName 固定表名。
@@ -199,7 +202,7 @@ func (r *Run) Clone() *Run {
 	}
 	out := *r
 	out.Outputs = r.Outputs.Clone()
-	out.Output = cloneMap(r.Output)
+	out.Output = CloneMap(r.Output)
 	if r.State != nil {
 		out.State = append(json.RawMessage(nil), r.State...)
 	}

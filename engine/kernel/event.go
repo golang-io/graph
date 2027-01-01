@@ -41,6 +41,10 @@ func (ev ActivityDone) Current(r *engine.Run) bool {
 	return r != nil && r.RunID == ev.RunID && r.Seq == ev.Seq && r.Attempt == ev.Attempt
 }
 
+// ActivityBatch 按给定顺序提交同一 Task 已产生的活动结果。每条都针对前一条
+// 推进后的状态校验，只有仍有效的结果计入 Task.Version，最终只输出一份变更。
+type ActivityBatch []ActivityDone
+
 // ChildDone 是子 Task 结束后交回父 Run 的结果。父 Run 不在 WAITING(subgraph)，
 // 或等待视图（Env.Awaiting）中该 Slot 指向的不是 ChildTaskID 时忽略，因此重复送达没有副作用。
 type ChildDone struct {
@@ -103,11 +107,12 @@ func SignalEvent(sig engine.Signal) (Event, error) {
 	}
 }
 
-func (Started) isEvent()      {}
-func (ActivityDone) isEvent() {}
-func (ChildDone) isEvent()    {}
-func (Resume) isEvent()       {}
-func (Pause) isEvent()        {}
-func (Cancel) isEvent()       {}
-func (wake) isEvent()         {}
-func (WakeDue) isEvent()      {}
+func (Started) isEvent()       {}
+func (ActivityDone) isEvent()  {}
+func (ActivityBatch) isEvent() {}
+func (ChildDone) isEvent()     {}
+func (Resume) isEvent()        {}
+func (Pause) isEvent()         {}
+func (Cancel) isEvent()        {}
+func (wake) isEvent()          {}
+func (WakeDue) isEvent()       {}

@@ -306,7 +306,8 @@ func (st *state) applyEffect(r *engine.Run, n graph.Node, eff *node.Effect) erro
 		}
 		r.Status, r.Output, r.State = graph.SUCCEEDED, output, nil
 		st.save(r)
-		return st.ended(r)
+		st.finishIfIdle()
+		return nil
 	case node.EffectFail:
 		msg := strings.TrimSpace(eff.Message)
 		if msg == "" {
@@ -375,24 +376,22 @@ func (st *state) taskEnded() {
 	}}
 }
 
-// ended 在一条分支完成（到达 end 或被跳过）时检查：当图中不再有未结束的 Run 时结束 Task。
-func (st *state) ended(_ *engine.Run) error {
-	if len(st.list(engine.Live...)) == 0 {
-		st.finishTask()
-	}
-	return nil
-}
-
-// finishTask 在全部可达分支执行完毕后汇总终态：收集所有真实完成 Finish 的 Run 输出（含提前结束，按 (FromEdgeID, RunID) 稳定浅合并），
-// 将 Task 置为 SUCCEEDED。
-func (st *state) finishTask() {
+// finishIfIdle 仅在全部路径结束后汇总 Finish 输出（含提前结束）。
+// 按 (FromEdgeID, RunID) 稳定合并，保留同名字段的覆盖顺序。
+func (st *state) finishIfIdle() {
 	t := st.task
 	if graph.IsTerminal(t.Status) {
 		return
 	}
+	// 先检查是否还有活跃分支，避免每条分支结束时都为此前的输出分配切片。
+	for _, r := range st.runs {
+		if slices.Contains(engine.Live, r.Status) {
+			return
+		}
+	}
 	var ends []*engine.Run
-	for _, r := range st.list(graph.SUCCEEDED) {
-		if r.Output != nil {
+	for _, r := range st.runs {
+		if r.Status == graph.SUCCEEDED && r.Output != nil {
 			ends = append(ends, r)
 		}
 	}

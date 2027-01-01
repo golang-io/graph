@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/golang-io/graph/node"
 	"gorm.io/gorm"
@@ -15,12 +14,10 @@ type Store struct {
 	nodes *node.Registry
 }
 
-// OpenDB 使用注入的 *gorm.DB 作为定义库并建表。
-// 不关闭传入连接；生命周期由业务应用管理。
+// OpenDB 绑定已有连接与节点注册表，不查询或修改表结构。连接由业务应用管理。
 func OpenDB(ctx context.Context, db *gorm.DB, nodes *node.Registry) (*Store, error) {
-	gdb := db.WithContext(ctx)
-	if err := gdb.AutoMigrate(&Definition{}); err != nil {
-		return nil, fmt.Errorf("graph store: migrate: %w", err)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if nodes == nil {
 		var err error
